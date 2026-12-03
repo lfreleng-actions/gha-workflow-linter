@@ -553,6 +553,13 @@ env:
 
 <!-- markdownlint-enable MD013 -->
 
+A step's `config:` input counts as a pin when its value parses as a
+coordinate and carries an explicit `@<ref>`, a `//` separator, or the
+workflow's own organisation as its host; the linter skips any other
+`config:` value as belonging to an unrelated action. Give a coordinate
+hosted in another organisation an explicit `@<ref>` so the linter
+checks it.
+
 The linter finds `env:` pins at the workflow level and under
 `jobs.<job>.env` when the variable's value names `allow_list.txt` or its
 name matches `*allow_list*`, `*allowlist*` or `*allow-list*`. The

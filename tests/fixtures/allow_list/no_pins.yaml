@@ -4,8 +4,10 @@
 # yamllint disable rule:line-length
 
 # A perfectly ordinary workflow with no allow-list coordinate anywhere.
-# The 'config' input here belongs to an unrelated action and does not
-# parse as a spec, so it is skipped rather than reported.
+# The 'config' inputs here belong to unrelated actions. The first does
+# not parse as a spec. The rest do parse, as '<org>/<repo>' or a bare
+# '<org>', but carry no '@<ref>', no '//' and a host org other than the
+# workflow org, so they too are skipped rather than reported.
 name: No pins
 
 on:
@@ -20,3 +22,13 @@ jobs:
         with:
           config: ./config/settings/unrelated.json
           verbose: 'true'
+      - uses: some-org/unrelated-action@6db537b3e6d060c3287c5a3ce2c28b55b0af330d  # v1.2.3
+        with:
+          path: config-sample
+          config: config-sample/patterns.yaml
+      - uses: some-org/unrelated-action@6db537b3e6d060c3287c5a3ce2c28b55b0af330d  # v1.2.3
+        with:
+          config: production
+      - uses: some-org/unrelated-action@6db537b3e6d060c3287c5a3ce2c28b55b0af330d  # v1.2.3
+        with:
+          config: some-org/settings

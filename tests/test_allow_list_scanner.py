@@ -447,10 +447,10 @@ class TestRecogniserPredicate:
         assert default_scanner.scan_file(path) == []
         assert len(custom.scan_file(path)) == 1
 
-    def test_step_config_needs_no_recogniser(
+    def test_step_config_needs_a_mark_of_intent(
         self, scanner: AllowListScanner, tmp_path: Path
     ) -> None:
-        """Location 1 is anchored structurally, not by key pattern."""
+        """Location 1 needs a mark of intent, not a key pattern."""
         path = tmp_path / "anchored.yaml"
         path.write_text(
             "---\n"
@@ -563,7 +563,6 @@ class TestStepConfigIntent:
     value, so a cross-org pin needs an explicit ``@<ref>``.
     """
 
-    @pytest.mark.xfail(strict=True)
     @pytest.mark.parametrize(
         "value",
         [
@@ -607,7 +606,6 @@ class TestStepConfigIntent:
 
         assert key_paths(pins) == ["jobs.build.steps.0.with.config"]
 
-    @pytest.mark.xfail(strict=True)
     def test_unmarked_alias_is_skipped(
         self, scanner: AllowListScanner, tmp_path: Path
     ) -> None:
