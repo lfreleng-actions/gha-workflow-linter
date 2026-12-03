@@ -528,6 +528,107 @@ class TestSkipRules:
         )
 
 
+def write_step_config(tmp_path: Path, value: str) -> Path:
+    """Write a workflow whose only step ``config:`` holds ``value``.
+
+    Args:
+        tmp_path: Directory to write into.
+        value: The scalar, exactly as it appears after ``config:``.
+
+    Returns:
+        Path to the written workflow.
+    """
+    path = tmp_path / "step-config.yaml"
+    path.write_text(
+        "---\n"
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - uses: some-org/unrelated-action@main\n"
+        "        with:\n"
+        f"          config: {value}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+class TestStepConfigIntent:
+    """A step ``config:`` that parses needs a mark of intent as well.
+
+    The value must carry an explicit ``@<ref>``, a ``//`` separator, or
+    the workflow org as its host org. Anything else belongs to another
+    action and is skipped, however well it parses under the grammar.
+    That includes a bare coordinate in another org, such as
+    ``other-org/.github``: syntax alone cannot tell it from an unrelated
+    value, so a cross-org pin needs an explicit ``@<ref>``.
+    """
+
+    @pytest.mark.xfail(strict=True)
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "config-sample/patterns.yaml",
+            "production",
+            "some-org/settings",
+            "other-org/.github",
+        ],
+    )
+    def test_unmarked_value_is_skipped(
+        self,
+        scanner: AllowListScanner,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        value: str,
+    ) -> None:
+        """A parsable value with no mark of intent yields no pin."""
+        path = write_step_config(tmp_path, value)
+
+        with caplog.at_level(logging.DEBUG):
+            pins = scanner.scan_file(path)
+
+        assert pins == []
+        assert "Skipping jobs.build.steps.0.with.config" in caplog.text
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            f"'@{SHA_V0_1_1}'",
+            "'lfreleng-actions@main'",
+            "'other-org//lists/allow_list.txt'",
+            "'lfreleng-actions'",
+            "'LFRELENG-ACTIONS/.github'",
+        ],
+    )
+    def test_marked_value_is_a_pin(
+        self, scanner: AllowListScanner, tmp_path: Path, value: str
+    ) -> None:
+        """An explicit ref, a ``//`` or the workflow org makes a pin."""
+        pins = scanner.scan_file(write_step_config(tmp_path, value))
+
+        assert key_paths(pins) == ["jobs.build.steps.0.with.config"]
+
+    @pytest.mark.xfail(strict=True)
+    def test_unmarked_alias_is_skipped(
+        self, scanner: AllowListScanner, tmp_path: Path
+    ) -> None:
+        """An unmarked ``env`` anchor consumed as ``config: *name``."""
+        path = tmp_path / "alias.yaml"
+        path.write_text(
+            "---\n"
+            "jobs:\n"
+            "  build:\n"
+            "    env:\n"
+            "      SAMPLE_CONFIG: &sample config-sample/patterns.yaml\n"
+            "    steps:\n"
+            "      - uses: some-org/unrelated-action@main\n"
+            "        with:\n"
+            "          config: *sample\n",
+            encoding="utf-8",
+        )
+
+        assert scanner.scan_file(path) == []
+
+
 class TestSourceAnchors:
     """Line, column and raw-line recovery."""
 
