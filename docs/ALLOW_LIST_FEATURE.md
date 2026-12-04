@@ -222,7 +222,7 @@ side of the quote it falls on.
 - `config: ${{ inputs.harden_runner_allowlist }}` — a GitHub expression,
   resolved at run time. Not a pin; skip silently. Where the expression
   reads an `env:` variable (`config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}`)
-  the pin is the variable's value, which §5.1 detects as location 4.
+  the pin is the variable's value, which §5.1 detects as location 4 or 7.
 - `config: 'lfreleng-actions@main'` — a branch ref. Not stale by SHA
   comparison, but *unpinned*; reported under a separate finding kind.
 - `config: config-sample/patterns.yaml` — another action's input that
@@ -299,27 +299,42 @@ dependency and gives us both precision *and* exact source positions.
 Stage 1 — **structural identification** (`allow_list_scanner.py`):
 
 Walk the composed node tree of each workflow / action file and collect
-candidate scalars from four known locations:
+candidate scalars from nine known locations:
 
 <!-- markdownlint-disable MD013 -->
 
-| #   | Location                                                                                              | Example                                                  |
-| --- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| 1   | `jobs.<job>.steps[*].with.config` where the value parses as a valid spec and carries a mark of intent | `config: '@18d9c444…'`                                   |
-| 2   | `on.workflow_call.inputs.<name>.default` where the value parses as a valid spec                       | `default: 'lfreleng-actions//…/allow_list.txt@bf6642f…'` |
-| 3   | `jobs.<job>.with.<name>` (reusable-workflow caller) where the value parses as a valid spec            | `harden_runner_allowlist: '…@bf6642f…'`                  |
-| 4   | `env.<name>` and `jobs.<job>.env.<name>` where the value parses as a valid spec                       | `HARDEN_RUNNER_ALLOWLIST: '…/allow_list.txt@8f4f0cf…'`   |
+| #   | Location                                                                                               | Example                                                  |
+| --- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| 1   | `jobs.<job>.steps[*].with.config` where the value parses as a valid spec and carries a mark of intent  | `config: '@18d9c444…'`                                   |
+| 2   | `on.workflow_call.inputs.<name>.default` where the value parses as a valid spec                        | `default: 'lfreleng-actions//…/allow_list.txt@bf6642f…'` |
+| 3   | `jobs.<job>.with.<name>` (reusable-workflow caller) where the value parses as a valid spec             | `harden_runner_allowlist: '…@bf6642f…'`                  |
+| 4   | `env.<name>` and `jobs.<job>.env.<name>` where the value parses as a valid spec                        | `HARDEN_RUNNER_ALLOWLIST: '…/allow_list.txt@8f4f0cf…'`   |
+| 5   | `runs.steps[*].with.config` in an action, under the rule for location 1                                | `config: '@18d9c444…'`                                   |
+| 6   | `inputs.<name>.default` in an action where the value parses as a valid spec                            | `default: '…/allow_list.txt@8f4f0cf…'`                   |
+| 7   | `jobs.<job>.steps[*].env.<name>` and `runs.steps[*].env.<name>` where the value parses as a valid spec | `HARDEN_RUNNER_ALLOWLIST: '@18d9c444…'`                  |
+| 8   | `jobs.<job>.steps[*].with.<name>` and `runs.steps[*].with.<name>` for any name but `config`            | `supplemental_config: '…/allow_list.txt@8f4f0cf…'`       |
+| 9   | `on.workflow_dispatch.inputs.<name>.default` where the value parses as a valid spec                    | `default: '…/allow_list.txt@8f4f0cf…'`                   |
 
 <!-- markdownlint-enable MD013 -->
+
+A document with a top-level `runs` mapping is an action, whatever its
+filename. Only in an action are the top-level `inputs` (location 6) and
+`runs.steps` (locations 5, 7 and 8) read. Sequence indices appear in key
+paths as decimal strings, for example
+`("runs", "steps", "0", "with", "config")`.
+
+A reference key listed in `UNPINNED_FLAG_PAIRS` reads its paired flag
+from the same `with` mapping at locations 3 and 8, and from the paired
+input's `default` at locations 2, 6 and 9.
 
 **There is no per-consumer registry.** Detection is anchored on the
 *syntax* — an input named `config`, or a scalar that parses as a valid
 config spec — never on which action happens to consume it. See §5.4.
 
-**Mark of intent** for location 1. The shared resolver's input is always
-named `config`, but other actions use that name too, and a relative path
-such as `config-sample/patterns.yaml` or a bare word such as
-`production` parses under the grammar. A step `config` therefore
+**Mark of intent** for locations 1 and 5. The shared resolver's input is
+always named `config`, but other actions use that name too, and a
+relative path such as `config-sample/patterns.yaml` or a bare word such
+as `production` parses under the grammar. A step `config` therefore
 qualifies only when it parses as a valid spec **and** at least one of
 these holds:
 
@@ -339,9 +354,9 @@ and reading the step's `uses:` would need the registry of consumers
 definition; writing it with an explicit `@<ref>`, as the
 organisation's pins already do, brings it back into the check.
 
-**Recogniser predicate** for locations 2, 3 and 4 (where the key name is
-arbitrary) — the scalar qualifies when it parses as a valid spec **and**
-either:
+**Recogniser predicate** for every location but 1 and 5 (where the key
+name is arbitrary) — the scalar qualifies when it parses as a valid spec
+**and** either:
 
 - the resolved candidate path ends in the conventional allow-list
   filename (`allow_list.txt`), or
@@ -372,8 +387,8 @@ Skip (no finding, debug log only) when the scalar:
 
 - contains `${{` — a GitHub expression, resolved at run time;
 - fails to parse under the spec grammar, at any location;
-- parses, but at location 1 carries no mark of intent (§5.1), or at
-  locations 2, 3 and 4 fails the recogniser predicate (avoids noisy
+- parses, but at location 1 or 5 carries no mark of intent (§5.1), or
+  at any other location fails the recogniser predicate (avoids noisy
   findings on unrelated inputs);
 - resolves to a host repo the run cannot resolve (see §6.4).
 
@@ -389,6 +404,12 @@ are not currently discovered. Add an opt-in
 `["examples/**/*.yaml", "examples/**/*.yml"]`, applied **only** to the
 allow-list checker) so the existing action-call scan behaviour is not
 changed.
+
+A file with no `uses:` call is still read: an action's input default
+or a step `env` beside a `run` step can hold a pin. `--files` resolves
+the named files whether or not they make action calls, and a run whose
+scan finds no action calls still reaches the allow-list check when
+discovery hands it a file.
 
 ### 5.4 Consumers are not special-cased
 

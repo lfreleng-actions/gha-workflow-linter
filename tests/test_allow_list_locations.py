@@ -70,7 +70,6 @@ def pins_by_path(
 class TestNewLocations:
     """Each new location yields its pin, anchored exactly."""
 
-    @pytest.mark.xfail(strict=True)
     @pytest.mark.parametrize(
         ("fixture", "key_path", "line", "column", "ref"),
         [
@@ -140,7 +139,6 @@ class TestNewLocations:
         assert (pin.line_number, pin.column) == (line, column)
         assert pin.spec.ref == ref
 
-    @pytest.mark.xfail(strict=True)
     @pytest.mark.parametrize(
         ("fixture", "expected"),
         [
@@ -216,7 +214,6 @@ class TestSkipped:
         """A GitHub expression under a recognised key is skipped."""
         assert key_path not in pins_by_path(scanner, FIXTURES / fixture)
 
-    @pytest.mark.xfail(strict=True)
     def test_action_step_config_needs_a_mark_of_intent(
         self, scanner: AllowListScanner, tmp_path: Path
     ) -> None:
@@ -258,7 +255,6 @@ class TestSkipped:
 class TestPairedFlags:
     """The unpinned flag is read beside each new reference location."""
 
-    @pytest.mark.xfail(strict=True)
     def test_step_with_and_dispatch_input_flags(
         self, scanner: AllowListScanner
     ) -> None:
@@ -280,7 +276,6 @@ class TestPairedFlags:
             f"jobs.build.steps.1.with.{supplemental}": UnpinnedOptIn.LITERAL,
         }
 
-    @pytest.mark.xfail(strict=True)
     def test_action_input_default_flag(
         self, scanner: AllowListScanner, tmp_path: Path
     ) -> None:
@@ -307,7 +302,6 @@ class TestPairedFlags:
 class TestAliases:
     """One scalar reached from several new locations is one pin."""
 
-    @pytest.mark.xfail(strict=True)
     def test_step_env_anchor_consumed_by_step_config(
         self, scanner: AllowListScanner, tmp_path: Path
     ) -> None:
@@ -376,7 +370,6 @@ def rewritten(
 class TestUpdate:
     """``--allow-list update`` rewrites pins at the new locations."""
 
-    @pytest.mark.xfail(strict=True)
     def test_action_file_pins_are_rewritten(self, tmp_path: Path) -> None:
         """Every stale pin in an action changes its ref and comment only."""
         path = tmp_path / "action.yaml"
@@ -398,7 +391,6 @@ class TestUpdate:
             f"        HARDEN_RUNNER_ALLOWLIST: '@{SHA_V0_12_2}'  # v0.12.2"
         )
 
-    @pytest.mark.xfail(strict=True)
     def test_step_env_pin_is_rewritten(self, tmp_path: Path) -> None:
         """A workflow step's ``env`` pin changes its ref and comment only.
 
@@ -474,7 +466,6 @@ class TestCommandLine:
         with mock.patch.object(AllowListResolver, "resolve", resolve):
             return _run_one_repository(config, options, cache)
 
-    @pytest.mark.xfail(strict=True)
     @pytest.mark.parametrize(
         "files",
         [
@@ -496,7 +487,6 @@ class TestCommandLine:
             SHA_V0_1_1, SHA_V0_12_2
         ).replace("# v0.1.1", f"# {TARGET.tag}")
 
-    @pytest.mark.xfail(strict=True)
     @pytest.mark.parametrize("mode", ["update", "verify"])
     def test_discovery_failure_is_unresolved(
         self, action: Path, mode: str

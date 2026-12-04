@@ -560,17 +560,24 @@ workflow's own organisation as its host; the linter skips any other
 hosted in another organisation an explicit `@<ref>` so the linter
 checks it.
 
-The linter finds `env:` pins at the workflow level and under
-`jobs.<job>.env` when the variable's value names `allow_list.txt` or its
-name matches `*allow_list*`, `*allowlist*` or `*allow-list*`. The
-`config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}` that consumes such a
-variable is an expression, not a pin, and the linter skips it.
+The linter finds `env:` pins at the workflow level, under
+`jobs.<job>.env` and under a step's `env`; step inputs other than
+`config`; reusable-workflow caller inputs; and the input defaults of
+`workflow_call` and `workflow_dispatch`. It counts each when the value
+names `allow_list.txt` or its key matches `*allow_list*`, `*allowlist*`
+or `*allow-list*`. The `config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}` that
+consumes such a variable is an expression, not a pin, and the linter
+skips it.
 
-These are values of `config:`, `default:` and `env:` keys, **not** `uses:`
-references, so Dependabot cannot see or bump them. They drift without
-warning, and a stale pin means a block-mode job lacks newly allow-listed
-endpoints, producing confusing `ECONNREFUSED` failures long after
-someone corrected the allow-list itself.
+In an action file, one whose top-level `runs:` is a mapping, the linter
+reads the same step locations under `runs.steps` and the `default:` of
+each entry under `inputs:`.
+
+These are values of `with:` inputs, `default:` and `env:` keys, **not**
+`uses:` references, so Dependabot cannot see or bump them. They drift
+without warning, and a stale pin means a block-mode job lacks newly
+allow-listed endpoints, producing confusing `ECONNREFUSED` failures long
+after someone corrected the allow-list itself.
 
 The linter detects these pins, resolves the host repository's latest
 release (dereferencing the annotated tag to its commit), and reports
