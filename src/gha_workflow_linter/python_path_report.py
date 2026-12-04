@@ -244,11 +244,9 @@ def _scalar_spans(text: str) -> dict[int, list[Span]]:
     after its last line, so the next line is not covered at all.
     """
     spans: dict[int, list[Span]] = defaultdict(list)
-    pending: list[yaml.Node] = [
-        document
-        for document in yaml.compose_all(text, Loader=yaml.SafeLoader)
-        if document is not None
-    ]
+    pending: list[yaml.Node] = list(
+        yaml.compose_all(text, Loader=yaml.SafeLoader)
+    )
     seen: set[int] = set()
     while pending:
         node = pending.pop()

@@ -2029,6 +2029,23 @@ class PythonpathTest(unittest.TestCase):
 class YamlTest(unittest.TestCase):
     """Workflow and action files as the runner reads them."""
 
+    def test_empty_documents_are_read_as_nothing(self) -> None:
+        """No document, or only empty ones, gives an empty YamlFile."""
+        from gha_workflow_linter.python_path import _yaml
+
+        for text in ("", "---\n---\n"):
+            with self.subTest(text=text):
+                self.assertEqual(_yaml.read(text, "workflow"), _yaml.YamlFile())
+
+    def test_empty_documents_hold_empty_scalars(self) -> None:
+        """An empty document composes to an empty scalar at its start."""
+        from gha_workflow_linter.python_path_report import _scalar_spans
+
+        self.assertEqual(_scalar_spans(""), {})
+        self.assertEqual(
+            _scalar_spans("---\n---\n"), {1: [(0, 0)], 2: [(0, 0)]}
+        )
+
     def test_folded_block_keeps_more_indented_lines(self) -> None:
         text = (
             "runs:\n  steps:\n    - shell: bash\n      run: >\n"
