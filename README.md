@@ -965,6 +965,48 @@ The rule identifiers and messages come from the scan engine and stay
 stable across releases. Each finding names its file's `kind`:
 `action` for composite action metadata, `workflow`, or `script`.
 
+#### Changing directory earns no exemption
+
+The check judges each command by what that command says. It does not
+track the working directory, so none of these clears `PPA001`,
+`PPA002` or `PPA003`:
+
+- a `cd` or `pushd` before the command, on the same line or earlier in
+  the block, in a subshell or not;
+- a `run:` step's `working-directory`, `${{ github.action_path }}` and
+  `${{ runner.temp }}` included.
+
+The check reports both of these steps:
+
+```yaml
+- shell: bash
+  run: |
+    (cd -- "${GITHUB_ACTION_PATH}" && exec python3 -E -s -m scripts.backend)
+- shell: bash
+  working-directory: ${{ github.action_path }}
+  run: python3 -E -s -m scripts.backend
+```
+
+Two remedies clear the finding. The fix is `-I` on the command itself:
+`python3 -I -m scripts.backend`. Under `-I` neither the working
+directory nor a script's own directory is on the import path, so a
+module in the action needs another route in. One is an installed
+package; another is a small entry-point script run by path,
+`python3 -I "${GITHUB_ACTION_PATH}/scripts/run_backend.py"`, that
+adds the action's root, found from its own `__file__`, to `sys.path`
+before it imports the module. Without that step the import fails with
+`ModuleNotFoundError`. Where the run is deliberate, the
+`python-path-ok` directive with a reason suppresses it (see
+[Suppressing a deliberate run](#suppressing-a-deliberate-run)).
+
+Proving a directory safe means modelling the shell, and on the
+organisation's repositories trusting a `cd` or a `working-directory`
+suppressed no finding. Rule 3, "No block-level trust", in
+[the design document](docs/python-path-linter/DESIGN.md) gives the
+measurements. `PPA008` differs: it reads the `astral-sh/setup-uv`
+step's own `working-directory` input, because that is the directory
+setup-uv works in.
+
 #### setup-uv and the caller's environment
 
 A composite action inherits its caller's job environment, so an
