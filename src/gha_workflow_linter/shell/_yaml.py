@@ -321,8 +321,7 @@ def read(text: str, kind: str) -> YamlFile:
     found = YamlFile()
     reader = _Reader(split_lines(text), kind, found)
     for document in documents:
-        if document is not None:
-            reader.visit(document, [], ())
+        reader.visit(document, [], ())
     return found
 
 
