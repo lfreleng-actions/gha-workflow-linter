@@ -15,7 +15,7 @@ Detection runs in two stages, as set out in section 5.1 of
 
 **Stage 1, structural identification.** The composed YAML node tree from
 :meth:`~gha_workflow_linter.scanner.WorkflowScanner.compose_workflow_file`
-is walked, and candidate scalars are collected from four locations:
+is walked, and candidate scalars are collected from nine locations:
 
 1. ``jobs.<job>.steps[*].with.config`` -- the shared resolver's input is
    always named ``config``, but other actions use the name too, so a
@@ -27,12 +27,23 @@ is walked, and candidate scalars are collected from four locations:
 4. ``env.<name>`` and ``jobs.<job>.env.<name>`` -- a variable the
    consuming step reads by expression, such as
    ``config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}``.
+5. ``runs.steps[*].with.config`` in an action, under the rule for
+   location 1.
+6. ``inputs.<name>.default`` in an action.
+7. ``jobs.<job>.steps[*].env.<name>`` and ``runs.steps[*].env.<name>``.
+8. ``jobs.<job>.steps[*].with.<name>`` and ``runs.steps[*].with.<name>``,
+   for any name but ``config``.
+9. ``on.workflow_dispatch.inputs.<name>.default``.
 
-Locations 2, 3 and 4 carry an arbitrary key name, so a scalar found there
-qualifies only when the recogniser predicate accepts it: it must parse
-under the grammar in :mod:`gha_workflow_linter.allow_list_spec` *and*
-either name the conventional allow-list filename explicitly or sit under
-a key whose name matches :data:`DEFAULT_KEY_PATTERNS`.
+A document is an action when it has a top-level ``runs`` mapping,
+whatever its filename; only then are its top-level ``inputs`` and
+``runs.steps`` read.
+
+Every location but 1 and 5 carries an arbitrary key name, so a scalar
+found there qualifies only when the recogniser predicate accepts it: it
+must parse under the grammar in :mod:`gha_workflow_linter.allow_list_spec`
+*and* either name the conventional allow-list filename explicitly or sit
+under a key whose name matches :data:`DEFAULT_KEY_PATTERNS`.
 
 **Stage 2, lexical extraction.** Comments are lexical and do not survive
 composition, so each candidate's source line is read back and the
@@ -111,9 +122,9 @@ __all__ = [
 ]
 
 #: Key-name patterns recognised as allow-list coordinates where the key
-#: name is arbitrary (locations 2, 3 and 4). Matched with :mod:`fnmatch`,
-#: case-insensitively. ``allow_list`` and ``allowlist`` are distinct
-#: spellings under glob matching, so both are listed.
+#: name is arbitrary (every location but 1 and 5). Matched with
+#: :mod:`fnmatch`, case-insensitively. ``allow_list`` and ``allowlist``
+#: are distinct spellings under glob matching, so both are listed.
 DEFAULT_KEY_PATTERNS: tuple[str, ...] = (
     "*allow_list*",
     "*allowlist*",
@@ -122,10 +133,10 @@ DEFAULT_KEY_PATTERNS: tuple[str, ...] = (
 
 #: Reference keys whose consumer accepts a deliberately floating ref,
 #: mapped to the flag that opts in to it. The flag must sit in the same
-#: mapping as the reference: the same ``with:`` block, or for a
-#: ``workflow_call`` input, the paired input's ``default``. This is an
-#: explicit table rather than a pattern, so an unrelated key can never
-#: switch pinning off by accident.
+#: mapping as the reference: the same ``with:`` block, or for an input,
+#: the paired input's ``default``. This is an explicit table rather than
+#: a pattern, so an unrelated key can never switch pinning off by
+#: accident.
 UNPINNED_FLAG_PAIRS: dict[str, str] = {
     "harden_runner_supplemental_allowlist": (
         "harden_runner_supplemental_unpinned"
@@ -136,6 +147,9 @@ UNPINNED_FLAG_PAIRS: dict[str, str] = {
 #: Marker introducing a GitHub expression. A value holding one is
 #: resolved at run time and is not a pin.
 _EXPRESSION_MARKER = "${{"
+
+#: Workflow triggers whose inputs carry a default (locations 2 and 9).
+_INPUT_TRIGGERS = ("workflow_call", "workflow_dispatch")
 
 
 class QuoteStyle(str, Enum):
@@ -389,46 +403,42 @@ def _is_trigger_key(node: yaml.nodes.ScalarNode) -> bool:
     return _key_text(node).lower() == "on"
 
 
-def _collect_step_configs(
-    steps_node: yaml.nodes.Node | None, job: str
-) -> Iterator[_Candidate]:
-    """Yield ``with.config`` scalars from a job's steps (location 1).
+def _paired_flag(
+    mapping: yaml.nodes.Node | None, name: str, *, in_default: bool
+) -> UnpinnedOptIn:
+    """Classify the flag paired with ``name`` in the same mapping.
 
     Args:
-        steps_node: The job's ``steps`` node, or ``None``.
-        job: Job name, for the key path.
+        mapping: The mapping holding the reference: a ``with`` block,
+            or an ``inputs`` block whose entries carry a ``default``.
+        name: The reference's key.
+        in_default: True when the flag is the paired input's
+            ``default`` rather than a value of ``mapping`` itself.
 
-    Yields:
-        One candidate per step carrying a scalar ``with.config``.
+    Returns:
+        What the paired flag declares, or :attr:`UnpinnedOptIn.NONE`
+        when ``name`` has no entry in :data:`UNPINNED_FLAG_PAIRS`.
     """
-    if not isinstance(steps_node, yaml.nodes.SequenceNode):
-        return
-    for index, step in enumerate(steps_node.value):
-        config = _child(_child(step, "with"), "config")
-        if isinstance(config, yaml.nodes.ScalarNode):
-            yield _Candidate(
-                node=config,
-                key_path=(
-                    "jobs",
-                    job,
-                    "steps",
-                    str(index),
-                    "with",
-                    "config",
-                ),
-                key_name="config",
-                anchored=True,
-            )
+    flag = UNPINNED_FLAG_PAIRS.get(name)
+    if flag is None:
+        return UnpinnedOptIn.NONE
+    node = _child(mapping, flag)
+    return _flag_opt_in(_child(node, "default") if in_default else node)
 
 
-def _collect_job_inputs(
-    with_node: yaml.nodes.Node | None, job: str
+def _collect_with(
+    with_node: yaml.nodes.Node | None,
+    prefix: tuple[str, ...],
+    *,
+    step: bool,
 ) -> Iterator[_Candidate]:
-    """Yield a reusable-workflow caller's inputs (location 3).
+    """Yield the inputs of a ``with`` block (locations 1, 3, 5 and 8).
 
     Args:
-        with_node: The job's ``with`` node, or ``None``.
-        job: Job name, for the key path.
+        with_node: The ``with`` node, or ``None``.
+        prefix: Key path of the job or step holding ``with``.
+        step: True for a step's ``with``, whose ``config`` is anchored
+            (locations 1 and 5); False for a reusable-workflow caller's.
 
     Yields:
         One candidate per scalar input. Recognition happens later.
@@ -436,30 +446,26 @@ def _collect_job_inputs(
     for key_node, value_node in _mapping_pairs(with_node):
         if isinstance(value_node, yaml.nodes.ScalarNode):
             name = _key_text(key_node)
-            flag = UNPINNED_FLAG_PAIRS.get(name)
             yield _Candidate(
                 node=value_node,
-                key_path=("jobs", job, "with", name),
+                key_path=(*prefix, "with", name),
                 key_name=name,
-                anchored=False,
-                unpinned_opt_in=(
-                    _flag_opt_in(_child(with_node, flag))
-                    if flag is not None
-                    else UnpinnedOptIn.NONE
-                ),
+                anchored=step and name == "config",
+                unpinned_opt_in=_paired_flag(with_node, name, in_default=False),
             )
 
 
 def _collect_env(
     env_node: yaml.nodes.Node | None, prefix: tuple[str, ...]
 ) -> Iterator[_Candidate]:
-    """Yield the variables of an ``env`` block (location 4).
+    """Yield the variables of an ``env`` block (locations 4 and 7).
 
     Args:
         env_node: The ``env`` node, or ``None``. An ``env`` written as
             an expression or any other non-mapping yields nothing.
         prefix: Key path of the block holding ``env``: empty at the
-            workflow level, ``("jobs", <job>)`` for a job.
+            workflow level, ``("jobs", <job>)`` for a job, and the
+            step's own path for a step.
 
     Yields:
         One candidate per scalar variable. Recognition happens later.
@@ -475,6 +481,33 @@ def _collect_env(
             )
 
 
+def _collect_steps(
+    steps_node: yaml.nodes.Node | None, prefix: tuple[str, ...]
+) -> Iterator[_Candidate]:
+    """Yield the ``with`` and ``env`` scalars of each step.
+
+    Args:
+        steps_node: A ``steps`` node, or ``None``.
+        prefix: Key path of the block holding ``steps``:
+            ``("jobs", <job>)`` in a workflow, ``("runs",)`` in an
+            action.
+
+    Yields:
+        Candidates from locations 1, 5, 7 and 8, step by step, in the
+        order each step writes its ``with`` and ``env`` keys.
+    """
+    if not isinstance(steps_node, yaml.nodes.SequenceNode):
+        return
+    for index, step in enumerate(steps_node.value):
+        step_path = (*prefix, "steps", str(index))
+        for key_node, value_node in _mapping_pairs(step):
+            name = _key_text(key_node)
+            if name == "with":
+                yield from _collect_with(value_node, step_path, step=True)
+            elif name == "env":
+                yield from _collect_env(value_node, step_path)
+
+
 def _collect_jobs(jobs_node: yaml.nodes.Node | None) -> Iterator[_Candidate]:
     """Yield every candidate beneath the ``jobs`` block.
 
@@ -482,25 +515,53 @@ def _collect_jobs(jobs_node: yaml.nodes.Node | None) -> Iterator[_Candidate]:
         jobs_node: The document's ``jobs`` node, or ``None``.
 
     Yields:
-        Candidates from locations 1, 3 and 4, job by job, in the order
-        each job writes its ``steps``, ``with`` and ``env`` keys.
+        Candidates from locations 1, 3, 4, 7 and 8, job by job, in the
+        order each job writes its ``steps``, ``with`` and ``env`` keys.
     """
     for key_node, job_node in _mapping_pairs(jobs_node):
         job = _key_text(key_node)
         for child_key, child_node in _mapping_pairs(job_node):
             name = _key_text(child_key)
             if name == "steps":
-                yield from _collect_step_configs(child_node, job)
+                yield from _collect_steps(child_node, ("jobs", job))
             elif name == "with":
-                yield from _collect_job_inputs(child_node, job)
+                yield from _collect_with(child_node, ("jobs", job), step=False)
             elif name == "env":
                 yield from _collect_env(child_node, ("jobs", job))
 
 
 def _collect_input_defaults(
+    inputs_node: yaml.nodes.Node | None, prefix: tuple[str, ...]
+) -> Iterator[_Candidate]:
+    """Yield input defaults (locations 2, 6 and 9).
+
+    Args:
+        inputs_node: An ``inputs`` node, or ``None``.
+        prefix: Key path of the block holding ``inputs``: empty in an
+            action, the trigger's path in a workflow.
+
+    Yields:
+        One candidate per input carrying a scalar default.
+    """
+    for key_node, input_node in _mapping_pairs(inputs_node):
+        default = _child(input_node, "default")
+        if isinstance(default, yaml.nodes.ScalarNode):
+            name = _key_text(key_node)
+            yield _Candidate(
+                node=default,
+                key_path=(*prefix, "inputs", name, "default"),
+                key_name=name,
+                anchored=False,
+                unpinned_opt_in=_paired_flag(
+                    inputs_node, name, in_default=True
+                ),
+            )
+
+
+def _collect_trigger_inputs(
     on_node: yaml.nodes.Node | None, on_key: str
 ) -> Iterator[_Candidate]:
-    """Yield ``workflow_call`` input defaults (location 2).
+    """Yield the input defaults of every trigger that takes inputs.
 
     Args:
         on_node: The trigger block's value node, or ``None``. A trigger
@@ -508,29 +569,23 @@ def _collect_input_defaults(
         on_key: The trigger key exactly as written, for the key path.
 
     Yields:
-        One candidate per input carrying a scalar default.
+        Candidates from locations 2 and 9, in the order the triggers
+        are written.
     """
-    inputs = _child(_child(on_node, "workflow_call"), "inputs")
-    for key_node, input_node in _mapping_pairs(inputs):
-        default = _child(input_node, "default")
-        if isinstance(default, yaml.nodes.ScalarNode):
-            name = _key_text(key_node)
-            flag = UNPINNED_FLAG_PAIRS.get(name)
-            yield _Candidate(
-                node=default,
-                key_path=(on_key, "workflow_call", "inputs", name, "default"),
-                key_name=name,
-                anchored=False,
-                unpinned_opt_in=(
-                    _flag_opt_in(_child(_child(inputs, flag), "default"))
-                    if flag is not None
-                    else UnpinnedOptIn.NONE
-                ),
+    for key_node, trigger_node in _mapping_pairs(on_node):
+        trigger = _key_text(key_node)
+        if trigger in _INPUT_TRIGGERS:
+            yield from _collect_input_defaults(
+                _child(trigger_node, "inputs"), (on_key, trigger)
             )
 
 
 def _collect_candidates(root: yaml.nodes.Node) -> list[_Candidate]:
-    """Walk a composed document for all four detection locations.
+    """Walk a composed document for every detection location.
+
+    A document with a top-level ``runs`` mapping is an action, whatever
+    its filename, and only then are its top-level ``inputs`` and
+    ``runs.steps`` read.
 
     Args:
         root: Root node of the composed tree.
@@ -538,16 +593,21 @@ def _collect_candidates(root: yaml.nodes.Node) -> list[_Candidate]:
     Returns:
         Every candidate scalar, in document order.
     """
+    runs = _child(root, "runs")
+    is_action = isinstance(runs, yaml.nodes.MappingNode)
     candidates: list[_Candidate] = []
     for key_node, value_node in _mapping_pairs(root):
+        key = _key_text(key_node)
         if _is_trigger_key(key_node):
-            candidates.extend(
-                _collect_input_defaults(value_node, _key_text(key_node))
-            )
-        elif _key_text(key_node) == "jobs":
+            candidates.extend(_collect_trigger_inputs(value_node, key))
+        elif key == "jobs":
             candidates.extend(_collect_jobs(value_node))
-        elif _key_text(key_node) == "env":
+        elif key == "env":
             candidates.extend(_collect_env(value_node, ()))
+        elif is_action and key == "inputs":
+            candidates.extend(_collect_input_defaults(value_node, ()))
+        elif is_action and key == "runs":
+            candidates.extend(_collect_steps(_child(runs, "steps"), ("runs",)))
     return candidates
 
 
@@ -714,8 +774,8 @@ class AllowListScanner:
             config: Linter configuration.
             workflow_org: Org owning the workflow being scanned. It
                 supplies the host org when a coordinate omits it.
-            key_patterns: Key-name patterns recognised in locations 2,
-                3 and 4. Defaults to :data:`DEFAULT_KEY_PATTERNS`.
+            key_patterns: Key-name patterns recognised in every
+                location but 1 and 5. Defaults to :data:`DEFAULT_KEY_PATTERNS`.
             filename: Conventional allow-list filename, the other half
                 of the recogniser predicate.
         """

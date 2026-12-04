@@ -2600,8 +2600,11 @@ def _scan_and_validate(
     """Scan workflows and validate their action calls.
 
     Returns a :class:`_ScanShortCircuit` when the run stops early (scan
-    error, nothing to validate, or aborted validation); otherwise returns
-    a :class:`_ValidationOutcome` for downstream processing.
+    error, aborted validation, or nothing to validate with the
+    allow-list check off); otherwise returns a
+    :class:`_ValidationOutcome` for downstream processing, empty when
+    there were no action calls but the allow-list check still has files
+    to read.
     """
     logger = logging.getLogger(__name__)
 
@@ -2657,13 +2660,7 @@ def _scan_and_validate(
             )
 
         if not workflow_calls:
-            if not options.quiet:
-                console.print("[yellow]No workflows found to validate[/yellow]")
-            # Not a failure: a repository with no workflows is a valid,
-            # clean result rather than one that could not be scanned.
-            # The caller still owes a document, which it emits from this
-            # outcome without running any stage over an empty scan.
-            return _ScanShortCircuit(0)
+            return _nothing_to_validate(config, options, scanner, shared_cache)
 
         # Count total calls for progress tracking
         total_calls = sum(len(calls) for calls in workflow_calls.values())
@@ -2700,6 +2697,56 @@ def _scan_and_validate(
     return _ValidationOutcome(
         workflow_calls, validation_errors, validator, total_calls
     )
+
+
+def _nothing_to_validate(
+    config: Config,
+    options: CLIOptions,
+    scanner: WorkflowScanner,
+    shared_cache: ValidationCache,
+) -> _ScanShortCircuit | _ValidationOutcome:
+    """Decide how a run continues when the scan found no action calls.
+
+    Args:
+        config: Resolved configuration.
+        options: Resolved CLI options.
+        scanner: Scanner providing the allow-list check's discovery.
+        shared_cache: Cache shared with every other stage.
+
+    Returns:
+        An empty outcome when the allow-list check runs and has files to
+        read, since a file with no action calls can still hold a pin (an
+        action's input default, a step ``env`` beside a ``run`` step),
+        or when its discovery failed under verify or update, so the
+        stage reports the failure; otherwise a clean short circuit.
+    """
+    if not options.quiet:
+        console.print("[yellow]No workflows found to validate[/yellow]")
+    if config.allow_list.enabled:
+        try:
+            has_files = bool(_allow_list_paths(config, options, scanner))
+        except Exception as e:  # noqa: BLE001 - as the stage would
+            # Under verify or update the stage repeats discovery and
+            # reports its failure as unresolved; stopping here would let
+            # the run pass unchecked. Advisory, it would skip the check.
+            # Both settings are booleans; identity keeps a stand-in
+            # config without them on the advisory path.
+            has_files = (
+                config.allow_list.verify is True
+                or config.allow_list.update is True
+            )
+            if not has_files:
+                logging.getLogger(__name__).warning(
+                    f"Allow-list check failed: {_describe_exception(e)}"
+                )
+        if has_files:
+            validator = ActionCallValidator(config, cache=shared_cache)
+            return _ValidationOutcome({}, [], validator, 0)
+    # Not a failure: a repository with no workflows is a valid, clean
+    # result rather than one that could not be scanned. The caller still
+    # owes a document, which it emits from this outcome without running
+    # any stage over an empty scan.
+    return _ScanShortCircuit(0)
 
 
 def _run_auto_fix_stage(
@@ -3318,8 +3365,10 @@ def _allow_list_paths(
 ) -> list[Path]:
     """Collect the files the allow-list check should read.
 
-    Honours ``--files`` so the check covers the same scope as validation.
-    Otherwise it adds ``allow_list.extra_globs`` to the usual discovery:
+    Honours ``--files`` so the check covers the same scope as validation,
+    including a named file with no action calls, which can still hold a
+    pin. Otherwise it adds ``allow_list.extra_globs`` to the usual
+    discovery:
     example caller workflows live outside ``.github/workflows`` and are
     not found by the standard scan, but they carry pins too.
 
@@ -3332,9 +3381,7 @@ def _allow_list_paths(
         Deduplicated file paths, in discovery order.
     """
     if options.files:
-        return list(
-            scanner.scan_directory(options.path, specific_files=options.files)
-        )
+        return list(scanner.resolve_specific_files(options.path, options.files))
 
     paths: list[Path] = list(scanner.find_workflow_files(options.path))
     seen = set(paths)
