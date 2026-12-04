@@ -18,7 +18,10 @@ Detection runs in two stages, as set out in section 5.1 of
 is walked, and candidate scalars are collected from four locations:
 
 1. ``jobs.<job>.steps[*].with.config`` -- the shared resolver's input is
-   always named ``config``, so this location is anchored by structure.
+   always named ``config``, but other actions use the name too, so a
+   scalar here qualifies only when it also carries a mark of intent:
+   an explicit ``@<ref>``, a ``//`` separator, or the workflow org as
+   its host org.
 2. ``on.workflow_call.inputs.<name>.default``.
 3. ``jobs.<job>.with.<name>`` -- a reusable-workflow caller.
 4. ``env.<name>`` and ``jobs.<job>.env.<name>`` -- a variable the
@@ -58,13 +61,16 @@ records which form was found so a rewrite can preserve it.
 
 Note:
     A scalar that fails to parse under the grammar is skipped with a
-    debug log wherever it is found, including the anchored ``config``
-    location. Section 5.4 is explicit that the failure mode for an
-    unrelated ``config:`` value must be a skip rather than a false
-    finding, and :class:`AllowListPin` has no representation for a spec
-    that did not resolve. Reporting a genuinely broken coordinate as
-    ``INVALID_SPEC`` (section 7.2) belongs to the orchestrator, which
-    knows which action consumes the input.
+    debug log wherever it is found, and so is a step ``config`` that
+    parses but carries no mark of intent. Section 5.4 is explicit that
+    the failure mode for an unrelated ``config:`` value must be a skip
+    rather than a false finding: a relative path such as
+    ``config-sample/patterns.yaml`` is a valid coordinate naming a host
+    repository that does not exist. :class:`AllowListPin` has no
+    representation for a spec that did not resolve. Reporting a
+    genuinely broken coordinate as ``INVALID_SPEC`` (section 7.2)
+    belongs to the orchestrator, which knows which action consumes the
+    input.
 """
 
 from __future__ import annotations
@@ -238,9 +244,10 @@ class _Candidate:
         node: The scalar node, carrying the source marks.
         key_path: Document path to the scalar.
         key_name: Name of the mapping key holding the scalar.
-        anchored: True when the location itself identifies the input
-            (``with.config`` on a step), so the recogniser predicate for
-            arbitrary key names does not apply.
+        anchored: True when the location names the input (``with.config``
+            on a step). The recogniser predicate for arbitrary key names
+            does not apply; the scalar needs a mark of intent instead,
+            as :func:`_marks_intent` decides.
         unpinned_opt_in: What the paired flag, if any, declares.
     """
 
@@ -650,6 +657,30 @@ def _names_conventional_filename(spec: ResolvedSpec, filename: str) -> bool:
     return subpath.rsplit("/", 1)[-1] == filename
 
 
+def _marks_intent(spec: ResolvedSpec, workflow_org: str) -> bool:
+    """Report whether a step ``config`` was written as a coordinate.
+
+    Other actions take an input named ``config`` too, and a relative
+    path or a bare word can parse under the grammar. Every pinned
+    coordinate in that position carries one of the marks tested here,
+    so a value with none is taken to belong to some other action. The
+    cost is a bare coordinate hosted in another org, which syntax
+    cannot tell from an unrelated value; it needs an explicit ref.
+
+    Args:
+        spec: The resolved coordinate.
+        workflow_org: Org owning the workflow being scanned.
+
+    Returns:
+        True when the author wrote an ``@<ref>`` or a ``//`` separator,
+        or when the host org is ``workflow_org``, compared without
+        regard to case and only when ``workflow_org`` is not empty.
+    """
+    if spec.source.ref or spec.source.has_subpath:
+        return True
+    return workflow_org != "" and spec.host_org.lower() == workflow_org.lower()
+
+
 class AllowListScanner:
     """Find allow-list pins, with exact source anchors, in YAML files.
 
@@ -806,16 +837,20 @@ class AllowListScanner:
             return None
 
         if candidate.anchored:
+            if _marks_intent(spec, self.workflow_org):
+                return spec
+            reason = (
+                "carries no '@<ref>', no '//' and no host org "
+                f"'{self.workflow_org}'"
+            )
+        elif _names_conventional_filename(
+            spec, self.filename
+        ) or _matches_key_pattern(candidate.key_name, self.key_patterns):
             return spec
-        if _names_conventional_filename(spec, self.filename):
-            return spec
-        if _matches_key_pattern(candidate.key_name, self.key_patterns):
-            return spec
+        else:
+            reason = f"names neither '{self.filename}' nor a recognised key"
 
-        self.logger.debug(
-            f"Skipping {key}: parses as a spec but names neither "
-            f"'{self.filename}' nor a recognised key"
-        )
+        self.logger.debug(f"Skipping {key}: parses as a spec but {reason}")
         return None
 
     def _lexical_context(

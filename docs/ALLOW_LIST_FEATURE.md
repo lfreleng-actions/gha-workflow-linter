@@ -225,6 +225,9 @@ side of the quote it falls on.
   the pin is the variable's value, which §5.1 detects as location 4.
 - `config: 'lfreleng-actions@main'` — a branch ref. Not stale by SHA
   comparison, but *unpinned*; reported under a separate finding kind.
+- `config: config-sample/patterns.yaml` — another action's input that
+  happens to parse as `<org>/<repo>`. It carries no mark of intent
+  (§5.1), so it is skipped rather than looked up.
 
 ## 3. What exists in the linter today
 
@@ -300,18 +303,41 @@ candidate scalars from four known locations:
 
 <!-- markdownlint-disable MD013 -->
 
-| #   | Location                                                                                   | Example                                                  |
-| --- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| 1   | `jobs.<job>.steps[*].with.config` — the shared resolver's input is always named `config`   | `config: '@18d9c444…'`                                   |
-| 2   | `on.workflow_call.inputs.<name>.default` where the value parses as a valid spec            | `default: 'lfreleng-actions//…/allow_list.txt@bf6642f…'` |
-| 3   | `jobs.<job>.with.<name>` (reusable-workflow caller) where the value parses as a valid spec | `harden_runner_allowlist: '…@bf6642f…'`                  |
-| 4   | `env.<name>` and `jobs.<job>.env.<name>` where the value parses as a valid spec            | `HARDEN_RUNNER_ALLOWLIST: '…/allow_list.txt@8f4f0cf…'`   |
+| #   | Location                                                                                              | Example                                                  |
+| --- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| 1   | `jobs.<job>.steps[*].with.config` where the value parses as a valid spec and carries a mark of intent | `config: '@18d9c444…'`                                   |
+| 2   | `on.workflow_call.inputs.<name>.default` where the value parses as a valid spec                       | `default: 'lfreleng-actions//…/allow_list.txt@bf6642f…'` |
+| 3   | `jobs.<job>.with.<name>` (reusable-workflow caller) where the value parses as a valid spec            | `harden_runner_allowlist: '…@bf6642f…'`                  |
+| 4   | `env.<name>` and `jobs.<job>.env.<name>` where the value parses as a valid spec                       | `HARDEN_RUNNER_ALLOWLIST: '…/allow_list.txt@8f4f0cf…'`   |
 
 <!-- markdownlint-enable MD013 -->
 
 **There is no per-consumer registry.** Detection is anchored on the
 *syntax* — an input named `config`, or a scalar that parses as a valid
 config spec — never on which action happens to consume it. See §5.4.
+
+**Mark of intent** for location 1. The shared resolver's input is always
+named `config`, but other actions use that name too, and a relative path
+such as `config-sample/patterns.yaml` or a bare word such as
+`production` parses under the grammar. A step `config` therefore
+qualifies only when it parses as a valid spec **and** at least one of
+these holds:
+
+- it carries an explicit ref (the source text has an `@`);
+- it carries the `//` path separator;
+- its host org is the workflow org (§6.3), compared without regard to
+  case and only when that org is not empty. This keeps the bare forms
+  `config: lfreleng-actions` and `config: lfreleng-actions/.github`
+  detected, and reported as unpinned, inside that org.
+
+The price of the third rule is a bare coordinate naming *another* org:
+`config: lfreleng-actions/.github` in a workflow outside
+`lfreleng-actions` carries no mark and is skipped, like
+`config: some-org/settings`. Syntax alone cannot tell the two apart,
+and reading the step's `uses:` would need the registry of consumers
+§5.4 rules out. Such a coordinate has no ref, so it is unpinned by
+definition; writing it with an explicit `@<ref>`, as the
+organisation's pins already do, brings it back into the check.
 
 **Recogniser predicate** for locations 2, 3 and 4 (where the key name is
 arbitrary) — the scalar qualifies when it parses as a valid spec **and**
@@ -345,8 +371,10 @@ mark it `auto_fixable=False` — we will not attempt a multi-line rewrite.
 Skip (no finding, debug log only) when the scalar:
 
 - contains `${{` — a GitHub expression, resolved at run time;
-- fails to parse under the spec grammar **and** the recogniser only
-  matched on key name (avoids noisy findings on unrelated inputs);
+- fails to parse under the spec grammar, at any location;
+- parses, but at location 1 carries no mark of intent (§5.1), or at
+  locations 2, 3 and 4 fails the recogniser predicate (avoids noisy
+  findings on unrelated inputs);
 - resolves to a host repo the run cannot resolve (see §6.4).
 
 ### 5.3 File discovery
@@ -402,7 +430,12 @@ uniformly is both simpler and more faithful to the model.
 One consequence worth stating plainly: because detection keys on syntax
 rather than on a consumer allow-list, an unrecognised or brand-new
 consumer is handled correctly by default, and the failure mode for an
-unrelated `config:` value is a skip (§5.2), not a false finding.
+unrelated `config:` value is a skip (§5.2), not a false finding. That
+holds for a value that parses as well as for one that does not: a step
+`config` counts only with a mark of intent (§5.1), which every pinned
+coordinate carries and an unrelated path or word does not. The one
+real coordinate it misses is an unpinned bare form naming another org
+(§5.1).
 
 ## 6. Resolution design
 
@@ -1777,8 +1810,9 @@ findings, remains a possible future improvement.
 
 **False positives are expensive.** A linter that cries wolf on a valid
 pin will be switched off. The recogniser predicate (§5.1) is deliberately
-conservative, `${{ }}` values are skipped, and unparsable scalars that
-only matched on key name produce nothing. Default severity is `WARNING`
+conservative, `${{ }}` values are skipped, unparsable scalars that
+only matched on key name produce nothing, and a step `config` without a
+mark of intent produces nothing either. Default severity is `WARNING`
 precisely so early false positives cannot block anyone.
 
 **Fork resolution.** The `@<sha>` shorthand resolves against the workflow
