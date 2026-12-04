@@ -11,8 +11,21 @@ LABEL org.opencontainers.image.vendor="The Linux Foundation"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/lfit/gha-workflow-linter"
 
-# Install system dependencies
-RUN apt-get update && \
+# Install system dependencies. The base image points APT at plain HTTP
+# and ships a CA bundle, so switch its sources to HTTPS first. The
+# check fails the build when a source is still on HTTP, as a base
+# image that moved its sources file would otherwise leave it.
+RUN sed -i 's|^URIs: http://|URIs: https://|' \
+        /etc/apt/sources.list.d/debian.sources && \
+    if grep -rs --include='*.list' --include='*.sources' \
+        '^[^#]*http://' /etc/apt; then \
+        echo 'An APT source still uses plain HTTP' >&2; \
+        exit 1; \
+    elif [ "$?" -ne 1 ]; then \
+        echo 'The APT source check could not run' >&2; \
+        exit 1; \
+    fi && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         git \
         openssh-client \
