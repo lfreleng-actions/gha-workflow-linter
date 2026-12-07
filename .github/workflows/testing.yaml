@@ -17,6 +17,8 @@ on:
       - '!.github/**'
       - '!.*'
       - '!tox.ini'
+      - '.dockerignore'
+      - '.github/workflows/testing.yaml'
 
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
@@ -25,6 +27,77 @@ concurrency:
 permissions: {}
 
 jobs:
+  docker-image:
+    name: 'Build and test Docker image'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    env:
+      # yamllint disable-line rule:line-length
+      HARDEN_RUNNER_ALLOWLIST: 'lfreleng-actions//.github/harden-runner/lfreleng-actions/allow_list.txt@92d676d006ece545f46a3ce022d13c5da01e36a7'  # v0.23.3
+    steps:
+      - name: 'Load egress allow-list (block mode)'
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb  # v0.16.4
+        with:
+          config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}
+      - name: 'Harden runner (block)'
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: 'block'
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+
+      - name: 'Checkout the repository'
+        # yamllint disable-line rule:line-length
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 'Build the Docker image'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/docker-build.log"
+          docker build --no-cache --progress=plain -t gha-workflow-linter . \
+            2>&1 | tee "$log"
+          # The shared allow-list also permits Debian on port 80.
+          if grep -E ' (Get|Hit|Ign|Err):[0-9]+ http://' "$log"; then
+            echo '::error::APT used plain HTTP during the image build'
+            exit 1
+          elif [[ $? -ne 1 ]]; then
+            echo '::error::Could not inspect the Docker build log'
+            exit 1
+          fi
+
+      - name: 'Check the entrypoint and APT sources'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none gha-workflow-linter --version
+          docker run --rm --network none --entrypoint /bin/sh \
+            gha-workflow-linter -ec '
+              set --
+              for path in /etc/apt/sources.list /etc/apt/sources.list.d; do
+                if [ -e "$path" ]; then
+                  set -- "$@" "$path"
+                fi
+              done
+              if [ "$#" -eq 0 ]; then
+                echo "::error::No APT source paths found in the image"
+                exit 1
+              fi
+              if grep -REn "^[[:space:]]*([^#[:space:]].*)?http://" "$@"; then
+                echo "::error::An APT source in the image uses plain HTTP"
+                exit 1
+              elif [ "$?" -ne 1 ]; then
+                echo "::error::Could not inspect APT sources in the image"
+                exit 1
+              fi
+            '
+
   ### Test the GitHub Action in this Repository ###
   tests:
     name: 'Test local GitHub Action'

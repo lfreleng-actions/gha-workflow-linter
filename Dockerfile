@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.title="gha-workflow-linter"
 LABEL org.opencontainers.image.description="GitHub Actions workflow linter for validating action and workflow calls"
 LABEL org.opencontainers.image.vendor="The Linux Foundation"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
-LABEL org.opencontainers.image.source="https://github.com/lfit/gha-workflow-linter"
+LABEL org.opencontainers.image.source="https://github.com/lfreleng-actions/gha-workflow-linter"
 
 # Install system dependencies. The base image points APT at plain HTTP
 # and ships a CA bundle, so switch its sources to HTTPS first. The
