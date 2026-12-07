@@ -2412,13 +2412,10 @@ pipeline {
 
 ### Docker Usage
 
-```bash
-# Using published image
-docker run --rm -v "$(pwd):/workspace" \
-  -e GITHUB_TOKEN=$GITHUB_TOKEN \
-  ghcr.io/lfreleng-actions/gha-workflow-linter:latest lint /workspace
+This project does not publish a prebuilt image. Build and run it from the
+repository root:
 
-# Build local image
+```bash
 docker build -t gha-workflow-linter .
 docker run --rm -v "$(pwd):/workspace" \
   -e GITHUB_TOKEN=$GITHUB_TOKEN \
