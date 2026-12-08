@@ -228,6 +228,11 @@ side of the quote it falls on.
 - `config: config-sample/patterns.yaml` — another action's input that
   happens to parse as `<org>/<repo>`. It carries no mark of intent
   (§5.1), so it is skipped rather than looked up.
+- `allow_list_summary: 'false'` — a flag whose key name matches the
+  allow-list patterns. `false` parses as a bare org, which would name a
+  host `false/.github` that does not exist. It carries no mark of intent
+  (§5.1), so it is skipped too; so is a path such as
+  `INPUT_ALLOW_LIST_PATH: /tmp/list.txt` in a step's `env`.
 
 ## 3. What exists in the linter today
 
@@ -331,12 +336,14 @@ input's `default` at locations 2, 6 and 9.
 *syntax* — an input named `config`, or a scalar that parses as a valid
 config spec — never on which action happens to consume it. See §5.4.
 
-**Mark of intent** for locations 1 and 5. The shared resolver's input is
-always named `config`, but other actions use that name too, and a
-relative path such as `config-sample/patterns.yaml` or a bare word such
-as `production` parses under the grammar. A step `config` therefore
-qualifies only when it parses as a valid spec **and** at least one of
-these holds:
+**Mark of intent** for locations 1 and 5, and for a value the
+recogniser predicate below accepts by its key name alone. The shared
+resolver's input is always named `config`, but other actions use that
+name too; flags such as `allow_list_summary` share the allow-list key
+names; and a relative path such as `config-sample/patterns.yaml` or a
+bare word such as `production` or `false` parses under the grammar.
+Such a value therefore qualifies only when it parses as a valid spec
+**and** at least one of these holds:
 
 - it carries an explicit ref (the source text has an `@`);
 - it carries the `//` path separator;
@@ -348,20 +355,25 @@ these holds:
 The price of the third rule is a bare coordinate naming *another* org:
 `config: lfreleng-actions/.github` in a workflow outside
 `lfreleng-actions` carries no mark and is skipped, like
-`config: some-org/settings`. Syntax alone cannot tell the two apart,
+`config: some-org/settings`; so is
+`harden_runner_supplemental_allowlist: 'onap'` outside `onap`, like
+`allow_list_mode: 'strict'`. Syntax alone cannot tell the two apart,
 and reading the step's `uses:` would need the registry of consumers
 §5.4 rules out. Such a coordinate has no ref, so it is unpinned by
 definition; writing it with an explicit `@<ref>`, as the
-organisation's pins already do, brings it back into the check.
+organisation's pins already do, or as `onap//`, brings it back into
+the check.
 
 **Recogniser predicate** for every location but 1 and 5 (where the key
 name is arbitrary) — the scalar qualifies when it parses as a valid spec
 **and** either:
 
 - the resolved candidate path ends in the conventional allow-list
-  filename (`allow_list.txt`), or
+  filename (`allow_list.txt`), which takes a `//` the author wrote, or
 - the key name matches a configurable pattern list, default
-  `["*allow_list*", "*allowlist*", "*allow-list*"]`.
+  `["*allow_list*", "*allowlist*", "*allow-list*"]`, **and** the value
+  carries a mark of intent, as above. A matching key name alone is not
+  enough.
 
 This is a documented, deterministic rule rather than a heuristic, and it
 is deliberately conservative: an unrecognised scalar is simply not a pin.
@@ -388,8 +400,10 @@ Skip (no finding, debug log only) when the scalar:
 - contains `${{` — a GitHub expression, resolved at run time;
 - fails to parse under the spec grammar, at any location;
 - parses, but at location 1 or 5 carries no mark of intent (§5.1), or
-  at any other location fails the recogniser predicate (avoids noisy
-  findings on unrelated inputs);
+  at any other location fails the recogniser predicate, including a
+  value under a matching key name that carries no mark of intent
+  (avoids noisy findings, and lookups of hosts that do not exist, on
+  unrelated inputs and flags);
 - resolves to a host repo the run cannot resolve (see §6.4).
 
 ### 5.3 File discovery
@@ -453,9 +467,10 @@ rather than on a consumer allow-list, an unrecognised or brand-new
 consumer is handled correctly by default, and the failure mode for an
 unrelated `config:` value is a skip (§5.2), not a false finding. That
 holds for a value that parses as well as for one that does not: a step
-`config` counts only with a mark of intent (§5.1), which every pinned
-coordinate carries and an unrelated path or word does not. The one
-real coordinate it misses is an unpinned bare form naming another org
+`config`, and a value recognised by its key name alone, count only with
+a mark of intent (§5.1), which every pinned coordinate carries and an
+unrelated path, flag or word does not. The one real coordinate it
+misses is an unpinned bare form naming another org, at any location
 (§5.1).
 
 ## 6. Resolution design
@@ -1832,8 +1847,10 @@ findings, remains a possible future improvement.
 **False positives are expensive.** A linter that cries wolf on a valid
 pin will be switched off. The recogniser predicate (§5.1) is deliberately
 conservative, `${{ }}` values are skipped, unparsable scalars that
-only matched on key name produce nothing, and a step `config` without a
-mark of intent produces nothing either. Default severity is `WARNING`
+only matched on key name produce nothing, and neither a step `config`
+nor a value that matched on key name produces anything without a mark
+of intent: a flag such as `allow_list_summary: 'false'` would otherwise
+pin a host `false/.github` that cannot resolve. Default severity is `WARNING`
 precisely so early false positives cannot block anyone.
 
 **Fork resolution.** The `@<sha>` shorthand resolves against the workflow

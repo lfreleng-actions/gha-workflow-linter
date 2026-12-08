@@ -593,7 +593,6 @@ class TestMarkOfIntent:
     word parses as an org and a two-segment path as ``<org>/<repo>``.
     """
 
-    @pytest.mark.xfail(strict=True)
     @pytest.mark.parametrize(
         "text",
         [
@@ -753,7 +752,6 @@ class TestMarkOfIntent:
         """An ``@<ref>``, a ``//``, the host org or the file name: a pin."""
         assert scan_text(scanner, tmp_path / "file.yaml", text) == [key_path]
 
-    @pytest.mark.xfail(strict=True)
     def test_aliased_flag_is_not_a_pin(
         self, scanner: AllowListScanner, tmp_path: Path
     ) -> None:
@@ -774,7 +772,6 @@ class TestMarkOfIntent:
 
         assert scan_text(scanner, tmp_path / "file.yaml", text) == []
 
-    @pytest.mark.xfail(strict=True)
     def test_update_asks_about_no_host_for_a_flag(self, tmp_path: Path) -> None:
         """``--allow-list update`` over a flag looks nothing up."""
         (tmp_path / "action.yaml").write_text(
