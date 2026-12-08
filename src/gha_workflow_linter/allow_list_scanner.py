@@ -43,7 +43,10 @@ Every location but 1 and 5 carries an arbitrary key name, so a scalar
 found there qualifies only when the recogniser predicate accepts it: it
 must parse under the grammar in :mod:`gha_workflow_linter.allow_list_spec`
 *and* either name the conventional allow-list filename explicitly or sit
-under a key whose name matches :data:`DEFAULT_KEY_PATTERNS`.
+under a key whose name matches :data:`DEFAULT_KEY_PATTERNS`. A key name
+alone is not enough: flags and paths share those names, and a bare word
+such as ``false`` parses as an org, so a scalar recognised by its key
+must also carry the mark of intent locations 1 and 5 require.
 
 **Stage 2, lexical extraction.** Comments are lexical and do not survive
 composition, so each candidate's source line is read back and the
@@ -72,8 +75,9 @@ records which form was found so a rewrite can preserve it.
 
 Note:
     A scalar that fails to parse under the grammar is skipped with a
-    debug log wherever it is found, and so is a step ``config`` that
-    parses but carries no mark of intent. Section 5.4 is explicit that
+    debug log wherever it is found, and so is a step ``config``, or a
+    scalar recognised by its key name alone, that parses but carries no
+    mark of intent. Section 5.4 is explicit that
     the failure mode for an unrelated ``config:`` value must be a skip
     rather than a false finding: a relative path such as
     ``config-sample/patterns.yaml`` is a valid coordinate naming a host
@@ -124,7 +128,9 @@ __all__ = [
 #: Key-name patterns recognised as allow-list coordinates where the key
 #: name is arbitrary (every location but 1 and 5). Matched with
 #: :mod:`fnmatch`, case-insensitively. ``allow_list`` and ``allowlist``
-#: are distinct spellings under glob matching, so both are listed.
+#: are distinct spellings under glob matching, so both are listed. A
+#: match alone does not make a pin: the value must also carry a mark of
+#: intent, since flags such as ``allow_list_summary`` share the names.
 DEFAULT_KEY_PATTERNS: tuple[str, ...] = (
     "*allow_list*",
     "*allowlist*",
@@ -261,7 +267,9 @@ class _Candidate:
         anchored: True when the location names the input (``with.config``
             on a step). The recogniser predicate for arbitrary key names
             does not apply; the scalar needs a mark of intent instead,
-            as :func:`_marks_intent` decides.
+            as :func:`_marks_intent` decides. A scalar that is not
+            anchored and is recognised by its key name alone needs one
+            too.
         unpinned_opt_in: What the paired flag, if any, declares.
     """
 
@@ -718,14 +726,16 @@ def _names_conventional_filename(spec: ResolvedSpec, filename: str) -> bool:
 
 
 def _marks_intent(spec: ResolvedSpec, workflow_org: str) -> bool:
-    """Report whether a step ``config`` was written as a coordinate.
+    """Report whether a value was written as a coordinate.
 
-    Other actions take an input named ``config`` too, and a relative
-    path or a bare word can parse under the grammar. Every pinned
-    coordinate in that position carries one of the marks tested here,
-    so a value with none is taken to belong to some other action. The
-    cost is a bare coordinate hosted in another org, which syntax
-    cannot tell from an unrelated value; it needs an explicit ref.
+    Applies to a step ``config`` and to a value recognised by its key
+    name alone. Other actions take an input named ``config`` too, flags
+    such as ``allow_list_summary`` share the allow-list key names, and a
+    relative path or a bare word can parse under the grammar. Every
+    pinned coordinate in those positions carries one of the marks tested
+    here, so a value with none is taken to be something else. The cost
+    is a bare coordinate hosted in another org, which syntax cannot tell
+    from an unrelated value; it needs an explicit ref or a ``//``.
 
     Args:
         spec: The resolved coordinate.
@@ -903,10 +913,15 @@ class AllowListScanner:
                 "carries no '@<ref>', no '//' and no host org "
                 f"'{self.workflow_org}'"
             )
-        elif _names_conventional_filename(
-            spec, self.filename
-        ) or _matches_key_pattern(candidate.key_name, self.key_patterns):
+        elif _names_conventional_filename(spec, self.filename):
             return spec
+        elif _matches_key_pattern(candidate.key_name, self.key_patterns):
+            if _marks_intent(spec, self.workflow_org):
+                return spec
+            reason = (
+                "sits under a recognised key but carries no '@<ref>', "
+                f"no '//' and no host org '{self.workflow_org}'"
+            )
         else:
             reason = f"names neither '{self.filename}' nor a recognised key"
 

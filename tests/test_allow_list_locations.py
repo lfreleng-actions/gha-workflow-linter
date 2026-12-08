@@ -508,3 +508,293 @@ class TestCommandLine:
         assert outcome.allow_list is not None
         assert outcome.allow_list.unresolved
         assert outcome.exit_code == exit_codes.ALLOW_LIST_UNRESOLVED
+
+
+CALLER_WORKFLOW = (
+    "---\n"
+    "on: push\n"
+    "jobs:\n"
+    "  call:\n"
+    "    uses: lfreleng-actions/build-workflows/.github/workflows/x.yaml@x\n"
+    "    with:\n"
+    "      {key}: {value}\n"
+)
+STEP_WORKFLOW = (
+    "---\n"
+    "on: push\n"
+    "jobs:\n"
+    "  build:\n"
+    "    runs-on: ubuntu-24.04\n"
+    "    steps:\n"
+    "      - uses: lfreleng-actions/harden-runner-block-action@x\n"
+    "        {block}:\n"
+    "          {key}: {value}\n"
+)
+ACTION_STEP = (
+    "---\n"
+    "runs:\n"
+    "  using: composite\n"
+    "  steps:\n"
+    "    - uses: lfreleng-actions/harden-runner-block-action@x\n"
+    "      with:\n"
+    "        {key}: {value}\n"
+)
+ACTION_INPUT = (
+    "---\n"
+    "inputs:\n"
+    "  {key}:\n"
+    "    default: {value}\n"
+    "runs:\n"
+    "  using: node24\n"
+    "  main: dist/index.js\n"
+)
+INPUT_WORKFLOW = (
+    "---\n"
+    "on:\n"
+    "  {event}:\n"
+    "    inputs:\n"
+    "      {key}:\n"
+    "        type: string\n"
+    "        default: {value}\n"
+    "jobs: {{}}\n"
+)
+WORKFLOW_ENV = "---\non: push\nenv:\n  {key}: {value}\njobs: {{}}\n"
+JOB_ENV = (
+    "---\n"
+    "on: push\n"
+    "jobs:\n"
+    "  build:\n"
+    "    runs-on: ubuntu-24.04\n"
+    "    env:\n"
+    "      {key}: {value}\n"
+    "    steps: []\n"
+)
+
+
+def scan_text(scanner: AllowListScanner, path: Path, text: str) -> list[str]:
+    """Write ``text`` to ``path`` and return its pins' dotted key paths.
+
+    Args:
+        scanner: The scanner under test.
+        path: File to write and scan.
+        text: The document.
+
+    Returns:
+        Dotted key path of each pin, in document order.
+    """
+    path.write_text(text, encoding="utf-8")
+    return list(pins_by_path(scanner, path))
+
+
+class TestMarkOfIntent:
+    """A value recognised by its key name alone needs a mark of intent.
+
+    Flags and paths share key names with allow-list coordinates: a bare
+    word parses as an org and a two-segment path as ``<org>/<repo>``.
+    """
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(
+                STEP_WORKFLOW.format(
+                    block="with", key="allow_list_summary", value="'false'"
+                ),
+                id="step-with-false",
+            ),
+            pytest.param(
+                STEP_WORKFLOW.format(
+                    block="with", key="allow_list_summary", value="'true'"
+                ),
+                id="step-with-true",
+            ),
+            pytest.param(
+                ACTION_STEP.format(key="allow_list_summary", value="'false'"),
+                id="action-step-with",
+            ),
+            pytest.param(
+                STEP_WORKFLOW.format(
+                    block="env",
+                    key="INPUT_ALLOW_LIST_PATH",
+                    value='"/tmp/does-not-exist.txt"',
+                ),
+                id="step-env-path",
+            ),
+            pytest.param(
+                STEP_WORKFLOW.format(
+                    block="env", key="ALLOW_LIST_MODE", value="strict"
+                ),
+                id="step-env-mode",
+            ),
+            pytest.param(
+                ACTION_INPUT.format(key="allow_list_summary", value='"true"'),
+                id="action-input-default",
+            ),
+            pytest.param(
+                INPUT_WORKFLOW.format(
+                    event="workflow_call",
+                    key="allow_list_summary",
+                    value="'false'",
+                ),
+                id="workflow-call-default",
+            ),
+            pytest.param(
+                INPUT_WORKFLOW.format(
+                    event="workflow_dispatch",
+                    key="allow_list_summary",
+                    value="'false'",
+                ),
+                id="workflow-dispatch-default",
+            ),
+            pytest.param(
+                WORKFLOW_ENV.format(key="ALLOW_LIST_SUMMARY", value="'false'"),
+                id="workflow-env",
+            ),
+            pytest.param(
+                JOB_ENV.format(key="ALLOW_LIST_SUMMARY", value="'false'"),
+                id="job-env",
+            ),
+            pytest.param(
+                CALLER_WORKFLOW.format(
+                    key="allow_list_summary", value="'false'"
+                ),
+                id="caller-with-flag",
+            ),
+            pytest.param(
+                CALLER_WORKFLOW.format(
+                    key="harden_runner_supplemental_allowlist", value="'onap'"
+                ),
+                id="caller-with-bare-other-org",
+            ),
+        ],
+    )
+    def test_unmarked_value_is_not_a_pin(
+        self, scanner: AllowListScanner, tmp_path: Path, text: str
+    ) -> None:
+        """No ``@<ref>``, no ``//`` and another host org: no pin."""
+        assert scan_text(scanner, tmp_path / "file.yaml", text) == []
+
+    @pytest.mark.parametrize(
+        ("text", "key_path"),
+        [
+            pytest.param(
+                CALLER_WORKFLOW.format(
+                    key="harden_runner_allowlist", value=f"'@{SHA_V0_1_1}'"
+                ),
+                "jobs.call.with.harden_runner_allowlist",
+                id="caller-with-ref",
+            ),
+            pytest.param(
+                JOB_ENV.format(
+                    key="AGENT_ORG_ALLOWLIST", value=f"'@{SHA_V0_1_1}'"
+                ),
+                "jobs.build.env.AGENT_ORG_ALLOWLIST",
+                id="job-env-ref",
+            ),
+            pytest.param(
+                STEP_WORKFLOW.format(
+                    block="env",
+                    key="HARDEN_RUNNER_ALLOWLIST",
+                    value="'lfreleng-actions@main'",
+                ),
+                "jobs.build.steps.0.env.HARDEN_RUNNER_ALLOWLIST",
+                id="step-env-ref",
+            ),
+            pytest.param(
+                ACTION_INPUT.format(
+                    key="harden_runner_allowlist", value=f"'@{SHA_V0_1_1}'"
+                ),
+                "inputs.harden_runner_allowlist.default",
+                id="action-input-ref",
+            ),
+            pytest.param(
+                CALLER_WORKFLOW.format(
+                    key="harden_runner_supplemental_allowlist",
+                    value="'onap//'",
+                ),
+                "jobs.call.with.harden_runner_supplemental_allowlist",
+                id="caller-with-separator",
+            ),
+            pytest.param(
+                WORKFLOW_ENV.format(
+                    key="HARDEN_RUNNER_ALLOWLIST", value="'lfreleng-actions'"
+                ),
+                "env.HARDEN_RUNNER_ALLOWLIST",
+                id="workflow-env-host-org",
+            ),
+            pytest.param(
+                CALLER_WORKFLOW.format(
+                    key="harden_runner_allowlist",
+                    value="'LFRELENG-ACTIONS/.github'",
+                ),
+                "jobs.call.with.harden_runner_allowlist",
+                id="caller-with-host-org-any-case",
+            ),
+            pytest.param(
+                STEP_WORKFLOW.format(
+                    block="with",
+                    key="supplemental_config",
+                    value="'other-org//.github/harden-runner/other-org/"
+                    "allow_list.txt'",
+                ),
+                "jobs.build.steps.0.with.supplemental_config",
+                id="step-with-names-file",
+            ),
+        ],
+    )
+    def test_marked_value_stays_a_pin(
+        self,
+        scanner: AllowListScanner,
+        tmp_path: Path,
+        text: str,
+        key_path: str,
+    ) -> None:
+        """An ``@<ref>``, a ``//``, the host org or the file name: a pin."""
+        assert scan_text(scanner, tmp_path / "file.yaml", text) == [key_path]
+
+    def test_aliased_flag_is_not_a_pin(
+        self, scanner: AllowListScanner, tmp_path: Path
+    ) -> None:
+        """A flag anchored in a job ``env`` and aliased into a step."""
+        text = (
+            "---\n"
+            "on: push\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    env:\n"
+            "      ALLOW_LIST_SUMMARY: &flag 'false'\n"
+            "    steps:\n"
+            "      - uses: lfreleng-actions/harden-runner-block-action@x\n"
+            "        with:\n"
+            "          allow_list_summary: *flag\n"
+        )
+
+        assert scan_text(scanner, tmp_path / "file.yaml", text) == []
+
+    def test_update_asks_about_no_host_for_a_flag(self, tmp_path: Path) -> None:
+        """``--allow-list update`` over a flag looks nothing up."""
+        (tmp_path / "action.yaml").write_text(
+            ACTION_INPUT.format(key="allow_list_summary", value='"true"'),
+            encoding="utf-8",
+        )
+        config = Config()
+        config.allow_list.org = WORKFLOW_ORG
+        config.allow_list.update = True
+        cache = ValidationCache(CacheConfig(cache_dir=tmp_path / "cache"))
+        options = CLIOptions(path=tmp_path, quiet=True)
+        asked: list[str] = []
+
+        async def resolve(
+            _: object, repo_keys: list[str], *__: object
+        ) -> dict[str, LatestRelease | None]:
+            asked.extend(repo_keys)
+            return dict.fromkeys(repo_keys)
+
+        with mock.patch.object(AllowListResolver, "resolve", resolve):
+            outcome = _run_one_repository(config, options, cache)
+
+        assert asked == []
+        assert outcome.allow_list is not None
+        assert not outcome.allow_list.unresolved
+        assert outcome.exit_code == exit_codes.SUCCESS

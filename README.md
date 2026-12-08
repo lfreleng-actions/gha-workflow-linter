@@ -564,8 +564,11 @@ The linter finds `env:` pins at the workflow level, under
 `jobs.<job>.env` and under a step's `env`; step inputs other than
 `config`; reusable-workflow caller inputs; and the input defaults of
 `workflow_call` and `workflow_dispatch`. It counts each when the value
-names `allow_list.txt` or its key matches `*allow_list*`, `*allowlist*`
-or `*allow-list*`. The `config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}` that
+names `allow_list.txt`, or when its key matches `*allow_list*`,
+`*allowlist*` or `*allow-list*` and the value carries the same mark of
+intent a step's `config:` needs. A key match alone does not count, so
+a flag such as `allow_list_summary: 'false'` is not a pin. The
+`config: ${{ env.HARDEN_RUNNER_ALLOWLIST }}` that
 consumes such a variable is an expression, not a pin, and the linter
 skips it.
 
