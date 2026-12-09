@@ -1,0 +1,14 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+name: Test
+"on":
+  workflow_call:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: "example/setup@0123456789abcdef0123456789abcdef01234567"  # v1.0.0
+  lint:
+    uses: ex/r/.github/workflows/b.yml@2222222222222222222222222222222222222222

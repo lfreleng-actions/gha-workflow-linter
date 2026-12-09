@@ -1,0 +1,10 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+name: Setup wrapper
+description: Calls the shared setup action
+runs:
+  using: composite
+  steps:
+    - uses: example/setup@0123456789abcdef0123456789abcdef01234567  # v1.0.0

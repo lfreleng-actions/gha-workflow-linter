@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+version = 1
+
+[[package]]
+name = "example"
+source = { git = "https://github.com/example/setup#0123456789abcdef0123456789abcdef01234567" }
