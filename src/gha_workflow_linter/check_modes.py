@@ -82,6 +82,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ACTION_CALLS",
     "ALLOW_LIST",
+    "PIN_POLICY",
     "PYTHON_PATH",
     "SPECS",
     "STDERR_MERGE",
@@ -103,6 +104,7 @@ class CheckId(str, Enum):
     ALLOW_LIST = "allow-list"
     STDERR_MERGE = "stderr-merge"
     PYTHON_PATH = "python-path"
+    PIN_POLICY = "pin-policy"
 
 
 class CheckMode(str, Enum):
@@ -317,11 +319,26 @@ Advisory by default: a finding only fails the run under
 """
 
 
+PIN_POLICY: Final = CheckSpec(
+    id=CheckId.PIN_POLICY,
+    flag="--pin-policy",
+    supported_modes=frozenset({CheckMode.OFF, CheckMode.REPORT}),
+    default_mode=CheckMode.REPORT,
+    refusals={
+        CheckMode.FIX: (
+            "rewriting mirrored copies is not implemented yet (#508 phase 3)"
+        ),
+        CheckMode.UPDATE: "pin policy does not advance pins",
+    },
+)
+
+
 SPECS: Final[Mapping[CheckId, CheckSpec]] = {
     ACTION_CALLS.id: ACTION_CALLS,
     ALLOW_LIST.id: ALLOW_LIST,
     STDERR_MERGE.id: STDERR_MERGE,
     PYTHON_PATH.id: PYTHON_PATH,
+    PIN_POLICY.id: PIN_POLICY,
 }
 """Every check, by identifier."""
 

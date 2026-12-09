@@ -46,6 +46,7 @@ import typer
 from . import (
     __version__,
     exit_codes,
+    pin_policy_report,
     python_path_report,
     stderr_merge_report,
 )
@@ -64,6 +65,7 @@ from .cache import CachePrimeReport, ValidationCache
 from .check_modes import (
     ACTION_CALLS,
     ALLOW_LIST,
+    PIN_POLICY,
     PYTHON_PATH,
     STDERR_MERGE,
     CheckId,
@@ -105,6 +107,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 
     from .git_ignored import IgnoreScope
+    from .pin_policy import PinPolicyResult
     from .python_path_report import PythonPathResult
     from .stderr_merge import StderrMergeResult
 
@@ -644,6 +647,7 @@ def _apply_check_modes(config: Config, options: CLIOptions) -> None:
         config.python_path.mode = (
             CheckMode.REPORT if config.python_path.enabled else CheckMode.OFF
         )
+    config.pin_policy_mode = PIN_POLICY.validate(options.pin_policy_mode)
 
 
 def _mode_from_action_call_flags(config: Config) -> CheckMode:
@@ -1105,6 +1109,19 @@ def _python_path_fields(mode: CheckMode | None, verify: bool) -> dict[str, Any]:
     return {"python_path_mode": mode, "verify_python_path": verify}
 
 
+_PIN_POLICY_OPTION = typer.Option(
+    PIN_POLICY.default_mode,
+    "--pin-policy",
+    metavar="MODE",
+    help="Check action pin agreement and copies: off or report (default: report)",
+)
+_VERIFY_PIN_POLICY_OPTION = typer.Option(
+    False,
+    "--verify-pin-policy",
+    help="Fail with status 9 if an unsuppressed pin policy finding remains",
+)
+
+
 class _LintDisplay(NamedTuple):
     verbose: bool
     quiet: bool
@@ -1483,12 +1500,7 @@ class _LintParameters:
     show_suppressed = typer.Option(
         False,
         "--show-suppressed",
-        help=(
-            "Report allow-list pins, stderr merges and python-path "
-            "findings silenced by an 'allow-list-pin-ok', "
-            "'stderr-merge-ok' or 'python-path-ok' directive. Never "
-            "affects the exit code"
-        ),
+        help="List findings silenced by a directive. Never affects the exit code",
     )
 
     allow_list_org = typer.Option(
@@ -1646,6 +1658,8 @@ def lint(
     floor: StderrMergeConfidence | None = _STDERR_MERGE_MIN_CONFIDENCE_OPTION,
     python_path: CheckMode | None = _PYTHON_PATH_OPTION,
     verify_python_path: bool = _VERIFY_PYTHON_PATH_OPTION,
+    pin_policy: CheckMode = _PIN_POLICY_OPTION,
+    verify_pin_policy: bool = _VERIFY_PIN_POLICY_OPTION,
     multi_repo: bool = _LintParameters.multi_repo,
     repo_depth: int = _LintParameters.repo_depth,
     _help: bool = _LintParameters.help,
@@ -1685,6 +1699,8 @@ def lint(
             allow_list_cooldown=allow_list_cooldown,
             **_stderr_merge_fields(stderr_merge, verify_stderr_merge, floor),
             **_python_path_fields(python_path, verify_python_path),
+            pin_policy_mode=pin_policy,
+            verify_pin_policy=verify_pin_policy,
         )
         raise typer.Exit(setup.run(options, github_token, workers))
 
@@ -2339,10 +2355,10 @@ def _read_inputs(config: Config, options: CLIOptions) -> set[Path]:
             # The stderr-merge check reads every file named, shell
             # scripts included, which the workflow resolver passes over.
             found |= _gathered(partial(named_files, repository, options.files))
-        else:
-            found |= _gathered(partial(scanner.find_workflow_files, repository))
-            for pattern in widest.allow_list.extra_globs:
-                found |= _gathered(partial(_glob_files, repository, pattern))
+        # Pin policy reads the whole repository even with --files.
+        found |= _gathered(partial(scanner.find_workflow_files, repository))
+        for pattern in widest.allow_list.extra_globs:
+            found |= _gathered(partial(_glob_files, repository, pattern))
         # Read for the cooldown unless one was given; included either
         # way, since a wider set only refuses more.
         found |= _gathered(partial(_dependabot_files, repository))
@@ -3165,6 +3181,7 @@ def _check_modes(
     allow_list_ran: bool,
     stderr_merge_ran: bool = False,
     python_path_ran: bool = False,
+    pin_policy_ran: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Describe what each check was asked to do, and whether it did it.
 
@@ -3185,6 +3202,7 @@ def _check_modes(
         allow_list_ran: Whether the allow-list check executed.
         stderr_merge_ran: Whether the stderr-merge check executed.
         python_path_ran: Whether the python-path check executed.
+        pin_policy_ran: Whether the pin policy check executed.
 
     Returns:
         Per check, the mode it was set to and whether it executed,
@@ -3208,6 +3226,10 @@ def _check_modes(
             "mode": config.python_path.mode.value,
             "ran": python_path_ran,
         },
+        CheckId.PIN_POLICY.value: {
+            "mode": config.pin_policy_mode.value,
+            "ran": pin_policy_ran,
+        },
     }
 
 
@@ -3223,6 +3245,7 @@ def _emit_results(
     rate_limited: bool = False,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> dict[str, Any] | None:
     """Generate and display the scan/validation results.
 
@@ -3240,6 +3263,7 @@ def _emit_results(
             tell that from a clean run.
         stderr_merge: Result of the stderr-merge check, when it ran.
         python_path: Result of the python-path check, when it ran.
+        pin_policy: Result of the pin policy check, when it ran.
 
     Returns:
         The JSON payload when ``collect_json`` is set, so a caller may
@@ -3289,9 +3313,11 @@ def _emit_results(
                 allow_list_ran=allow_list_ran,
                 stderr_merge_ran=stderr_merge is not None,
                 python_path_ran=python_path is not None,
+                pin_policy_ran=pin_policy is not None,
             ),
             stderr_merge=stderr_merge,
             python_path=python_path,
+            pin_policy=pin_policy,
         )
         if not collect_json:
             sink.publish(document)
@@ -3327,6 +3353,9 @@ def _emit_results(
         )
         python_path_report.render_text(
             python_path, show_suppressed=options.show_suppressed
+        )
+        pin_policy_report.render_text(
+            pin_policy, show_suppressed=options.show_suppressed
         )
     return collected
 
@@ -3587,6 +3616,7 @@ def _determine_exit_code(
     rate_limited: bool = False,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> int:
     """Compute the process exit code from fixes and validation errors.
 
@@ -3609,6 +3639,8 @@ def _determine_exit_code(
             Advisory unless ``--verify-stderr-merge``.
         python_path: Result of the python-path check, when it ran.
             Advisory unless ``--verify-python-path``.
+        pin_policy: Result of the pin policy check, when it ran.
+            Advisory unless ``--verify-pin-policy``.
 
     Returns:
         A code from :mod:`gha_workflow_linter.exit_codes`.
@@ -3616,6 +3648,7 @@ def _determine_exit_code(
     codes: list[int] = [
         stderr_merge_report.exit_code(config, stderr_merge),
         python_path_report.exit_code(config, python_path),
+        pin_policy_report.exit_code(pin_policy),
     ]
 
     if rate_limited and _demanded_an_answer(options, config):
@@ -3719,6 +3752,7 @@ class RunOutcome:
         allow_list: Outcome of the allow-list stage, when it ran.
         stderr_merge: Result of the stderr-merge check, when it ran.
         python_path: Result of the python-path check, when it ran.
+        pin_policy: Result of the pin policy check, when it ran.
         files_changed: How many files a fixer rewrote.
         defects: Validation errors left unrepaired, excluding test
             references and anything the auto-fixer rewrote.
@@ -3755,6 +3789,7 @@ class RunOutcome:
     error: str | None = None
     json_payload: dict[str, Any] | None = None
     rate_limited: bool = False
+    pin_policy: PinPolicyResult | None = None
 
 
 def run_linter(
@@ -3815,6 +3850,7 @@ def _short_circuit_document(
     rate_limited: bool,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> dict[str, Any]:
     """Build the JSON document for a run that ended before validating.
 
@@ -3837,6 +3873,7 @@ def _short_circuit_document(
             checkout itself and so runs whatever the workflow scan found.
         python_path: Result of the python-path check, offline in the
             same way.
+        pin_policy: Result of the offline pin policy check.
 
     Returns:
         The document, ready to print or collect.
@@ -3857,9 +3894,11 @@ def _short_circuit_document(
                 allow_list_ran=False,
                 stderr_merge_ran=stderr_merge is not None,
                 python_path_ran=python_path is not None,
+                pin_policy_ran=pin_policy is not None,
             ),
             stderr_merge=stderr_merge,
             python_path=python_path,
+            pin_policy=pin_policy,
         )
 
     validator = ActionCallValidator(config, cache=shared_cache)
@@ -3881,9 +3920,11 @@ def _short_circuit_document(
             allow_list_ran=False,
             stderr_merge_ran=stderr_merge is not None,
             python_path_ran=python_path is not None,
+            pin_policy_ran=pin_policy is not None,
         ),
         stderr_merge=stderr_merge,
         python_path=python_path,
+        pin_policy=pin_policy,
     )
 
 
@@ -3895,11 +3936,12 @@ def _short_circuit_outcome(
     payload: dict[str, Any] | None,
     rate_limited: bool,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> RunOutcome:
     """Finish a run whose workflow scan ended it early.
 
-    The stderr-merge and python-path checks have already run, being
-    offline, so their reports and exit codes still reach the caller.
+    The offline checks have already run, so their reports and exit codes
+    still reach the caller.
 
     Args:
         config: Resolved configuration for this repository.
@@ -3909,6 +3951,7 @@ def _short_circuit_outcome(
         payload: The JSON document, when one was built.
         rate_limited: Whether pre-flight found the API rate-limited.
         python_path: Result of the python-path check, when it ran.
+        pin_policy: Result of the pin policy check, when it ran.
 
     Returns:
         What the run produced.
@@ -3920,14 +3963,19 @@ def _short_circuit_outcome(
         python_path_report.render_text(
             python_path, show_suppressed=options.show_suppressed
         )
+        pin_policy_report.render_text(
+            pin_policy, show_suppressed=options.show_suppressed
+        )
     return RunOutcome(
         exit_code=exit_codes.combine(
             scan_result.exit_code,
             stderr_merge_report.exit_code(config, stderr_merge),
             python_path_report.exit_code(config, python_path),
+            pin_policy_report.exit_code(pin_policy),
         ),
         stderr_merge=stderr_merge,
         python_path=python_path,
+        pin_policy=pin_policy,
         error=scan_result.error,
         json_payload=payload,
         # Recorded even though the ordering in _scan_and_validate
@@ -3944,6 +3992,7 @@ def _short_circuit_outcome(
 class _OfflineResults(NamedTuple):
     merges: StderrMergeResult | None
     runs: PythonPathResult | None
+    pins: PinPolicyResult | None
 
 
 def _finish_short_circuit(
@@ -3973,7 +4022,7 @@ def _finish_short_circuit(
     Returns:
         What the run produced, for aggregation by the caller.
     """
-    merges, runs = offline
+    merges, runs, pin_policy = offline
     payload = None
     sink = _DocumentSink.for_options(options)
     if collect_json or sink.wanted:
@@ -3989,11 +4038,19 @@ def _finish_short_circuit(
             rate_limited,
             merges,
             runs,
+            pin_policy,
         )
         if not collect_json:
             sink.publish(payload)
     return _short_circuit_outcome(
-        config, options, scan_result, merges, payload, rate_limited, runs
+        config,
+        options,
+        scan_result,
+        merges,
+        payload,
+        rate_limited,
+        runs,
+        pin_policy,
     )
 
 
@@ -4053,7 +4110,7 @@ def _finish_validation(
 ) -> RunOutcome:
     """Publish validation results and record the repository's outcome."""
     config, options, scanner, collect_json, rate_limited = context
-    merges, runs = offline
+    merges, runs, pins = offline
     payload = _emit_results(
         options,
         scanner,
@@ -4065,6 +4122,7 @@ def _finish_validation(
         rate_limited=rate_limited,
         stderr_merge=merges,
         python_path=runs,
+        pin_policy=pins,
     )
 
     # Report outdated actions when auto-fix repaired validation errors but
@@ -4093,10 +4151,12 @@ def _finish_validation(
             rate_limited=rate_limited,
             stderr_merge=merges,
             python_path=runs,
+            pin_policy=pins,
         ),
         allow_list=allow_list,
         stderr_merge=merges,
         python_path=runs,
+        pin_policy=pins,
         files_changed=sum(
             1
             for changes in autofix.fixed_files.values()
@@ -4151,6 +4211,7 @@ def _run_one_repository(
     offline = _OfflineResults(
         stderr_merge_report.run_stage(config, options, scanner),
         python_path_report.run_stage(config, options, scanner),
+        pin_policy_report.run_stage(config, options, scanner),
     )
 
     scan_result = _scan_and_validate(
@@ -4170,6 +4231,12 @@ def _run_one_repository(
     autofix, allow_list = _run_online_stages(
         config, options, shared_cache, scan_result, rate_limited=rate_limited
     )
+    if offline.pins is not None and (
+        autofix.fixed_files or (allow_list and allow_list.fixed_count)
+    ):
+        offline = offline._replace(
+            pins=pin_policy_report.run_stage(config, options, scanner)
+        )
     return _finish_validation(
         _ReportContext(config, options, scanner, collect_json, rate_limited),
         scan_result,
@@ -4655,8 +4722,8 @@ def _incomplete_status(outcome: RunOutcome) -> str | None:
     repository that was examined and found clean from one that was
     never examined. A rate-limited run did not run the checks; an
     unresolved host left the allow-list check incomplete; and a
-    stderr-merge or python-path scan that recorded problems could not
-    read a file, or failed outright. In each case the empty counts
+    offline check that recorded problems could not read a file, or
+    failed outright. In each case the empty counts
     beside the label say nothing, and ``clean`` or ``findings`` on a
     row of zeros would tell the reader the opposite of what happened.
 
@@ -4670,8 +4737,13 @@ def _incomplete_status(outcome: RunOutcome) -> str | None:
         return "[red]rate-limited[/red]"
     if outcome.allow_list and outcome.allow_list.unresolved:
         return "[red]unresolved[/red]"
-    if (outcome.stderr_merge and outcome.stderr_merge.problems) or (
-        outcome.python_path and outcome.python_path.problems
+    if any(
+        report is not None and report.problems
+        for report in (
+            outcome.stderr_merge,
+            outcome.python_path,
+            outcome.pin_policy,
+        )
     ):
         return "[red]scan failed[/red]"
     return None
@@ -4699,8 +4771,8 @@ def _sweep_status(outcome: RunOutcome) -> str:
     gives the reader no way to tell the two apart. A rate-limited
     repository gets one for the same reason, and is read from the
     recorded state rather than the exit code, since an advisory run
-    reports success however little it managed to check. A stderr-merge
-    or python-path scan that recorded problems is labelled
+    reports success however little it managed to check. An offline
+    check that recorded problems is labelled
     ``scan failed`` for the same reason, with or without ``--verify-*``.
 
     Args:
@@ -4725,6 +4797,7 @@ def _sweep_status(outcome: RunOutcome) -> str:
         or outcome.autofix_error
         or (outcome.stderr_merge and outcome.stderr_merge.enforced())
         or (outcome.python_path and outcome.python_path.enforced())
+        or (outcome.pin_policy and outcome.pin_policy.has_findings())
     ):
         return "[yellow]findings[/yellow]"
 
@@ -5242,6 +5315,7 @@ def build_json_results(
     check_modes: Mapping[str, dict[str, Any]] | None = None,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> dict[str, Any]:
     """
     Build the JSON results document for one repository.
@@ -5273,6 +5347,8 @@ def build_json_results(
         python_path: Result of the python-path check. The
             ``python_path`` key is always present, with
             ``checked: false`` when the check did not run.
+        pin_policy: Result of the pin policy check, reported with the same
+            ``checked`` contract under ``pin_policy``.
 
     Returns:
         The results as a JSON-serialisable mapping.
@@ -5319,6 +5395,7 @@ def build_json_results(
         result.update(build_allow_list_json(allow_list, root=scan_path))
     result.update(stderr_merge_report.build_json(stderr_merge))
     result.update(python_path_report.build_json(python_path))
+    result.update(pin_policy_report.build_json(pin_policy))
 
     return result
 
@@ -5334,6 +5411,7 @@ def output_json_results(
     check_modes: Mapping[str, dict[str, Any]] | None = None,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> None:
     """
     Output results in JSON format.
@@ -5350,6 +5428,7 @@ def output_json_results(
         check_modes: Each check's mode, by check name
         stderr_merge: Result of the stderr-merge check, when it ran
         python_path: Result of the python-path check, when it ran
+        pin_policy: Result of the pin policy check, when it ran
     """
     result = build_json_results(
         scan_summary,
@@ -5361,6 +5440,7 @@ def output_json_results(
         check_modes=check_modes,
         stderr_merge=stderr_merge,
         python_path=python_path,
+        pin_policy=pin_policy,
     )
 
     # Use plain print() to avoid Rich formatting/ANSI codes in JSON output

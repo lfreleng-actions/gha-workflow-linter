@@ -197,6 +197,7 @@ should do:
 | `--allow-list`   | `off｜report｜update`      | `report` | `harden-runner` allow-list pins          |
 | `--stderr-merge` | `off｜report`              | `report` | Stderr merged into output used as data   |
 | `--python-path`  | `off｜report`              | `report` | Python runs that take in workspace files |
+| `--pin-policy`   | `off｜report`              | `report` | Agreement and copies of dependency pins  |
 
 <!-- markdownlint-enable MD013 MD060 -->
 
@@ -367,16 +368,17 @@ Example output (default behavior, test actions skipped):
 | `6`  | Rate-limited API, and the run asked it to verify or update            |
 | `7`  | `--verify-python-path` and a python-path finding that gates remains   |
 | `8`  | `--verify-stderr-merge` and a stderr merge used as data remains       |
+| `9`  | `--verify-pin-policy` and a pin policy finding remains                |
 
 <!-- markdownlint-enable MD013 -->
 
 When more than one applies, the most significant wins: `6`, then `4`,
-then `3`, then `5`, then `7`, then `8`, then `1`. A check that could
+then `3`, then `5`, then `7`, then `8`, then `9`, then `1`. A check that could
 not run outranks a stale result, because enforcement reporting success
 when it never looked is worse than useless. A condition you asked about
 by name outranks the generic `1`, and nothing masks it.
 
-Codes `3`, `4`, `5`, `7` and `8` require the matching `--verify-*` flag.
+Codes `3`, `4`, `5`, `7`, `8` and `9` require the matching `--verify-*` flag.
 Without it, the linter reports those findings and leaves the exit code
 alone.
 
@@ -1514,6 +1516,77 @@ annotates the right file.
 6. **Out of scope.** The check does not read `.pth` files or Python
    source files.
 
+### Pin policy checking
+
+Dependabot bumps `uses:` references, not the copies of those pins in
+tests, scripts, or configuration. When call sites disagree, some jobs
+run old code; when a test hard-codes the old pin, the next bump can
+break the test.
+
+- **PP001 — Agreement.** Calls to the same action or reusable workflow
+  should pin the same 40-hex commit in workflows and composite actions.
+  If callers pin two or more commits, the report names every call site,
+  its SHA, and its version comment. Different subpaths of one repository
+  are separate dependencies. `--action-calls` handles tags and branches.
+- **PP002 — Copy guard.** For each SHA pinned in `uses:` or a harden-runner
+  allow-list `config:`, `default:` or `env:` value, report each line that
+  copies it outside workflow and action files. Test that calls agree or
+  check the dependency's inputs instead of asserting a fixed SHA.
+
+The copy guard reads Git-tracked UTF-8 text in the working tree, up to
+1 MiB per file. It skips workflow and action YAML, Markdown, `LICENSES/`,
+`examples/`, any path with a `fixtures` component, `*.lock`,
+`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, and `go.sum`.
+Configured exclusions (`--exclude`) match absolute or repository-relative paths.
+Without a Git checkout, it checks agreement but has no tracked files to
+search. The policy scans the repository even when `--files` limits the
+other checks. A multi-repository sweep checks each checkout separately.
+
+```bash
+# Report without failing the run (the default)
+gha-workflow-linter lint --pin-policy report
+
+# Fail with exit code 9 if an unsuppressed finding remains
+gha-workflow-linter lint --verify-pin-policy
+
+# Skip this check
+gha-workflow-linter lint --pin-policy off
+```
+
+The check does not rewrite files or resolve releases. To run it on its
+own, turn `--action-calls`, `--allow-list`, `--stderr-merge`, and
+`--python-path` off. With verification enabled, an incomplete scan
+also fails. If an allow-list pin uses the `@<sha>` shorthand and neither
+the environment nor Git remotes identify its organisation, the scan
+reports the source line as a problem. Pass `--allow-list-org`
+to check those pins and their copies.
+
+#### Deliberate copies
+
+Use `pin-policy-ok` for a deliberate exception, such as asserting the
+source commit of a vendored script:
+
+```python
+# gha-workflow-linter: pin-policy-ok -- vendored script source commit
+assert vendored_source_commit == "0123456789abcdef0123456789abcdef01234567"
+```
+
+The inline form is `# pin-policy-ok -- reason` after the copy. The reason
+is optional. For recognised file extensions, use the language's comment
+marker in either form (`#` in Python or `//` in Rust, for example).
+Directive detection is best-effort, not a security boundary.
+Directive-like text inside a string literal in any language may suppress
+a copy.
+JavaScript and TypeScript suppressions must be line comments before the
+first invalid statement. In `.sh` and `.bash` files, heredoc text is
+not a comment, and an ambiguous parse cannot authorise a suppression.
+In YAML and Go files, text inside a scalar, block scalar or raw string
+is not a comment; malformed YAML or an unterminated Go literal cannot
+authorise a suppression. For other files, the copy guard accepts `#`,
+`//`, `--`, and `;`. Suppressed findings do not affect the exit code;
+the report counts them, `--show-suppressed` shows the details, and JSON
+includes them with `"suppressed": true`.
+
 ### What Gets Scanned
 
 The linter walks the tree below the path you give it, collecting
@@ -1704,6 +1777,10 @@ repos:
       # in a composite action)
       - id: gha-python-path
 ```
+
+With a release that includes pin policy checking, add `gha-pin-policy`
+to the `hooks` list to enforce it offline. The hook runs on staged text
+files and scans the whole checkout, including copies outside YAML.
 
 ### As a GitHub Action
 
@@ -2128,7 +2205,8 @@ then reports none of what it repaired.
     "action-calls": {"mode": "fix", "ran": true},
     "allow-list": {"mode": "report", "ran": true},
     "stderr-merge": {"mode": "report", "ran": true},
-    "python-path": {"mode": "report", "ran": true}
+    "python-path": {"mode": "report", "ran": true},
+    "pin-policy": {"mode": "report", "ran": true}
   },
   "error": null,
   "scan_summary": {
@@ -2266,6 +2344,12 @@ flag or from `python_path.verify` in the configuration file:
 }
 ```
 
+`pin_policy` is also always present. Its `findings` carry `rule`, `path`
+(relative to the scanned directory), `line`, `action`, `sha`, `comment`
+(the source version comment, or `null`), and `suppressed`. `summary`
+counts the total and suppressed findings, `problems` lists unreadable
+inputs, and `verify` records whether the run enforced the policy.
+
 Argument parsing sits outside that guarantee, by design. The argument
 parser rejects an unreadable path or an out-of-range `--repo-depth`
 before the linter starts, exiting `2` — the code reserved for a usage
@@ -2313,6 +2397,8 @@ file given with `config-file` still decides it.
 | `verify-stderr-merge` | Fail when a high or medium stderr merge remains               | No       | `false` |
 | `python-path`         | Python-path check mode: `off` or `report`                     | No       |         |
 | `verify-python-path`  | Fail on PPA001 to PPA008, or PPA011 to PPA014 in an action    | No       | `false` |
+| `pin-policy`          | Pin policy check mode: `off` or `report`                      | No       |         |
+| `verify-pin-policy`   | Fail when an unsuppressed pin policy finding remains          | No       | `false` |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -2375,6 +2461,8 @@ Options:
                              on: low, medium or high (default: medium)
   --python-path MODE         off|report (default: report)
   --verify-python-path       Fail when a Python run takes in workspace files
+  --pin-policy MODE          off|report (default: report)
+  --verify-pin-policy        Fail on conflicting or copied pins
   --show-suppressed          List findings silenced by a directive
   --allow-prerelease         Allow prerelease versions for latest
   --no-allow-prerelease      Disallow prerelease versions

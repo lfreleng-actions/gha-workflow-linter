@@ -2039,11 +2039,14 @@ class YamlTest(unittest.TestCase):
 
     def test_empty_documents_hold_empty_scalars(self) -> None:
         """An empty document composes to an empty scalar at its start."""
-        from gha_workflow_linter.python_path_report import _scalar_spans
+        import yaml
 
-        self.assertEqual(_scalar_spans(""), {})
+        from gha_workflow_linter.shell._yaml import scalar_spans
+
+        self.assertEqual(scalar_spans(yaml.compose_all("")), {})
         self.assertEqual(
-            _scalar_spans("---\n---\n"), {1: [(0, 0)], 2: [(0, 0)]}
+            scalar_spans(yaml.compose_all("---\n---\n")),
+            {1: [(0, 0)], 2: [(0, 0)]},
         )
 
     def test_folded_block_keeps_more_indented_lines(self) -> None:

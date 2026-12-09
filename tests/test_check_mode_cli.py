@@ -86,6 +86,8 @@ def _off(workspace: Path) -> list[str]:
         "off",
         "--python-path",
         "off",
+        "--pin-policy",
+        "off",
     ]
 
 
@@ -391,6 +393,7 @@ class TestOffMeansTheCheckDoesNotRun:
             "allow-list": {"mode": "off", "ran": False},
             "stderr-merge": {"mode": "off", "ran": False},
             "python-path": {"mode": "off", "ran": False},
+            "pin-policy": {"mode": "off", "ran": False},
         }
 
     def test_a_setup_failure_still_names_every_check(
@@ -426,6 +429,7 @@ class TestOffMeansTheCheckDoesNotRun:
             "allow-list": {"mode": None, "ran": False},
             "stderr-merge": {"mode": None, "ran": False},
             "python-path": {"mode": None, "ran": False},
+            "pin-policy": {"mode": None, "ran": False},
         }
 
     def test_a_settled_failure_reports_the_modes_it_settled(

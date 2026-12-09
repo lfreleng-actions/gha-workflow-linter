@@ -169,7 +169,6 @@ class TestCapabilityIsDeclaredNotImplied:
         assert PYTHON_PATH.default_mode is CheckMode.REPORT
         assert PYTHON_PATH.choices == ("off", "report")
 
-    @pytest.mark.xfail(strict=True, reason="pin policy not implemented")
     def test_pin_policy_reports_by_default(self) -> None:
         spec = spec_for(CheckId("pin-policy"))
         assert spec.default_mode is CheckMode.REPORT

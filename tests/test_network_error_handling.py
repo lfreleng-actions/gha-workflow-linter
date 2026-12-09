@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from gha_workflow_linter.action_call_check import ActionCallValidator
+from gha_workflow_linter.check_modes import CheckMode
 from gha_workflow_linter.exceptions import (
     AuthenticationError,
     GitHubAPIError,
@@ -391,7 +392,7 @@ class TestCLIErrorHandling:
             ReferenceType,
         )
 
-        config = Config()
+        config = Config(pin_policy_mode=CheckMode.OFF)
         options = CLIOptions(path=Path("."))
 
         # Create mock workflow calls to trigger validation
@@ -443,7 +444,7 @@ class TestCLIErrorHandling:
             ReferenceType,
         )
 
-        config = Config()
+        config = Config(pin_policy_mode=CheckMode.OFF)
         options = CLIOptions(path=Path("."))
 
         # Create mock workflow calls to trigger validation

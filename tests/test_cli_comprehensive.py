@@ -18,6 +18,7 @@ import typer
 from typer.testing import CliRunner
 
 from gha_workflow_linter import __version__
+from gha_workflow_linter.check_modes import CheckMode
 from gha_workflow_linter.cli import (
     _create_api_stats_table,
     _create_scan_summary_table,
@@ -487,7 +488,7 @@ class TestRunLinter:
 
     def setup_method(self) -> None:
         """Set up test fixtures."""
-        self.config = Config()
+        self.config = Config(pin_policy_mode=CheckMode.OFF)
         self.options = CLIOptions(
             path=Path("/tmp"),
             verbose=False,

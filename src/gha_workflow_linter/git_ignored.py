@@ -41,6 +41,8 @@ Anything that stops git answering leaves the path in, as it always was.
 
 from __future__ import annotations
 
+import errno
+from fnmatch import fnmatch
 import functools
 import logging
 import os
@@ -51,7 +53,7 @@ from typing import TYPE_CHECKING
 from .git_refs import git_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,26 @@ def _environment() -> dict[str, str]:
     for name in _local_variables():
         env.pop(name, None)
     return env
+
+
+def tracked_files(root: Path, *, timeout: int) -> list[Path]:
+    """List indexed paths beneath a resolved root, ignoring hook git state."""
+    if IgnoreIndex(timeout).top(root) is None:
+        return []
+    result = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--cached", "-z"],
+        capture_output=True,
+        check=True,
+        env=_environment(),
+        timeout=timeout,
+    )
+    return sorted(
+        {
+            root / os.fsdecode(name)
+            for name in result.stdout.split(b"\0")
+            if name
+        }
+    )
 
 
 class _Repository:
@@ -424,7 +446,12 @@ class IgnoreScope:
             return self._repository.ignores(relative)
         return self._repository.ignores(f"{self._prefix}/{relative}")
 
-    def ignores(self, path: Path) -> bool:
+    def ignores(
+        self,
+        path: Path,
+        *,
+        on_link_error: Callable[[str], None] | None = None,
+    ) -> bool:
         """Report whether a path from anywhere, such as a glob, is ignored.
 
         Each component is judged as named, shallowest first, by the
@@ -439,21 +466,28 @@ class IgnoreScope:
         in one go would collapse it past an ignored hop: with
         ``node_modules/pkg`` a link elsewhere, a tracked link through it
         would be judged only at the far end, where nothing ignores it.
-        A chain that loops, runs too long or dangles is treated as
-        ignored, since it names nothing that could be read, and it never
-        reaches ``Path.resolve``, which raises on a loop before 3.13.
+        An unreadable link or a chain that runs out of budget is skipped
+        without reaching ``Path.resolve``, which raises on a loop before
+        3.13.
         Every link met while expanding one path, however nested, draws
         on one budget, as the kernel counts them; a budget per component
         let links within links multiply the work without limit.
 
         Args:
             path: Any spelling of a path.
+            on_link_error: Report a failed link traversal separately from an
+                ignore-rule match.
 
         Returns:
-            True when a component is ignored by the repository holding
-            it. See ``_judge`` for the two exemptions.
+            True when link traversal fails or a component is ignored by
+            the repository holding it. See ``_judge`` for the exemptions.
         """
-        return self._walk(path.absolute(), _MAX_LINKS) is None
+        try:
+            return self._walk(path.absolute(), _MAX_LINKS) is None
+        except OSError as error:
+            if on_link_error is not None:
+                on_link_error(f"Cannot resolve {path}: {error}")
+            return True
 
     def _walk(self, absolute: Path, budget: int) -> tuple[Path, int] | None:
         """Judge an absolute path component by component, following links.
@@ -464,8 +498,10 @@ class IgnoreScope:
 
         Returns:
             The path with every link followed and the budget left, or
-            None when a component is ignored or the links loop, run out
-            or dangle.
+            None when a component is ignored.
+
+        Raises:
+            OSError: A link could not be read or the link budget ran out.
         """
         current = Path(absolute.anchor)
         for name in absolute.parts[1:]:
@@ -485,11 +521,8 @@ class IgnoreScope:
                 current = candidate
                 continue
             if budget <= 0:
-                return None
-            try:
-                link = Path(os.readlink(candidate))
-            except OSError:
-                return None
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), candidate)
+            link = Path(os.readlink(candidate))
             followed = self._walk(
                 link if link.is_absolute() else current / link, budget - 1
             )
@@ -598,64 +631,122 @@ class IgnoreScope:
             else:
                 yield path
 
-    def glob(self, base: Path, pattern: str) -> Iterator[Path]:
+    def glob(
+        self,
+        base: Path,
+        pattern: str,
+        *,
+        onerror: Callable[[str], None] | None = None,
+    ) -> Iterator[Path]:
         """Expand a glob as ``Path.glob`` does, without entering ignored trees.
 
         Only the directories a ``**`` component stands for are walked
         here, and a directory judged ignored is not entered: everything
         beneath it would be judged ignored too, since judgement runs
         component by component. The parts before and after the ``**``
-        are matched by ``Path.glob`` itself, so case and hidden-name
-        matching stay as each Python version has them. Everything else
-        goes to ``Path.glob`` unchanged: a pattern without a whole ``**``
-        component, ending in one (3.13 added files to what that
-        returns), absolute, or ending in a separator.
+        are normally matched by ``Path.glob`` itself. With ``onerror``,
+        file globs report filesystem errors that ``Path.glob`` skips.
 
         Args:
             base: Directory the pattern is relative to.
             pattern: The glob.
+            onerror: Report filesystem errors that would hide matches.
 
         Yields:
             Each match once, unfiltered; pass them through ``keep``.
         """
         seen: set[Path] = set()
-        for path in self._glob(base, pattern):
+        for path in self._glob(base, pattern, onerror):
             if path not in seen:
                 seen.add(path)
                 yield path
 
-    def _glob(self, base: Path, pattern: str) -> Iterator[Path]:
+    def _glob(
+        self,
+        base: Path,
+        pattern: str,
+        onerror: Callable[[str], None] | None,
+    ) -> Iterator[Path]:
         """Expand a glob, splitting it at its first ``**`` component.
 
         Args:
             base: Directory the pattern is relative to.
             pattern: The glob.
+            onerror: Optional enumeration error reporter.
 
         Yields:
             Each match, possibly more than once.
         """
-        parts = PurePath(pattern).parts
-        if (
-            "**" not in parts
-            or parts[-1] == "**"
-            or PurePath(pattern).is_absolute()
-            or pattern.endswith(("/", os.sep))
-        ):
+        path = PurePath(pattern)
+        parts = path.parts
+        if path.is_absolute() or pattern.endswith(("/", os.sep)):
+            yield from base.glob(pattern)
+            return
+        if "**" not in parts:
+            yield from self._glob_segment(base, pattern, onerror)
+            return
+        if parts[-1] == "**":
+            if onerror is not None:
+                # Preserve native terminal ** results across Python versions.
+                for _ in self._glob(base, f"{pattern}/*", onerror):
+                    pass
             yield from base.glob(pattern)
             return
         split = parts.index("**")
         tail = str(PurePath(*parts[split + 1 :]))
-        starts = base.glob(str(PurePath(*parts[:split]))) if split else [base]
+        starts = (
+            self._glob_segment(base, str(PurePath(*parts[:split])), onerror)
+            if split
+            else [base]
+        )
         for start in starts:
             # A start reached through a directory that cannot be searched,
             # such as locked/.., is passed over as a native ``**`` passes
             # over it; Python 3.12's glob raises from inside one.
-            if not os.path.isdir(start):
+            if onerror is None and not os.path.isdir(start):
                 continue
-            for directory in self._directories(start):
-                yield from self._glob(directory, tail)
+            for directory in self._directories(start, onerror):
+                yield from self._glob(directory, tail, onerror)
 
-    def _directories(self, start: Path) -> Iterator[Path]:
+    def _glob_segment(
+        self,
+        base: Path,
+        pattern: str,
+        onerror: Callable[[str], None] | None,
+    ) -> Iterator[Path]:
+        """Match a non-recursive pattern, exposing errors when requested."""
+        if onerror is None:
+            yield from base.glob(pattern)
+            return
+        parts = PurePath(pattern).parts
+        if not parts:
+            yield from base.glob(pattern)
+            return
+        pending = [(base, 0)]
+        while pending:
+            directory, index = pending.pop()
+            if index == len(parts):
+                yield directory
+                continue
+            if self.ignores(directory, on_link_error=onerror):
+                continue
+            try:
+                pending.extend(
+                    (match, index + 1)
+                    for match in _match_component(directory, parts[index])
+                )
+            except FileNotFoundError as error:
+                if os.path.islink(directory) and not os.path.exists(directory):
+                    onerror(str(error))
+                continue
+            except NotADirectoryError:
+                continue
+            except OSError as error:
+                onerror(str(error))
+
+    def _directories(
+        self, start: Path, onerror: Callable[[str], None] | None
+    ) -> Iterator[Path]:
         """Walk the directories a ``**`` stands for, leaving ignored ones out.
 
         As ``Path.glob`` expands ``**`` on every supported version: the
@@ -665,6 +756,7 @@ class IgnoreScope:
 
         Args:
             start: Where the ``**`` begins.
+            onerror: Optional enumeration error reporter.
 
         Yields:
             Each directory not ignored, depth first.
@@ -672,7 +764,7 @@ class IgnoreScope:
         pending = [start]
         while pending:
             directory = pending.pop()
-            if self.ignores(directory):
+            if self.ignores(directory, on_link_error=onerror):
                 continue
             yield directory
             try:
@@ -680,23 +772,49 @@ class IgnoreScope:
                     names = [
                         entry.name
                         for entry in entries
-                        if _is_real_directory(entry)
+                        if _is_real_directory(entry, onerror)
                     ]
-            except OSError:
+            except FileNotFoundError as error:
+                if onerror is not None and os.path.islink(directory):
+                    onerror(str(error))
+                continue
+            except NotADirectoryError:
+                continue
+            except OSError as error:
+                if onerror is not None:
+                    onerror(str(error))
                 continue
             pending.extend(directory / name for name in reversed(names))
 
 
-def _is_real_directory(entry: os.DirEntry[str]) -> bool:
+def _match_component(directory: Path, part: str) -> Iterator[Path]:
+    """Match one path component without hiding enumeration failures."""
+    if not any(marker in part for marker in "*?["):
+        path = directory / part
+        path.lstat()
+        yield path
+        return
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if fnmatch(entry.name, part):
+                yield directory / entry.name
+
+
+def _is_real_directory(
+    entry: os.DirEntry[str], onerror: Callable[[str], None] | None
+) -> bool:
     """Report whether a listed entry is a directory and not a link.
 
     Args:
         entry: A directory entry.
+        onerror: Optional enumeration error reporter.
 
     Returns:
         True for a directory ``**`` descends into.
     """
     try:
         return entry.is_dir(follow_symlinks=False)
-    except OSError:
+    except OSError as error:
+        if onerror is not None:
+            onerror(str(error))
         return False
