@@ -1,0 +1,17 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+name: Build
+"on":
+  workflow_call:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: example/setup@0123456789abcdef0123456789abcdef01234567  # v1.0.0
+        with:
+          config:
+            'ex//allow_list.txt@9988776655443322110099887766554433221100'
+  compile:
+    uses: ex/r/.github/workflows/a.yml@1111111111111111111111111111111111111111

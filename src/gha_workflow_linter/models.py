@@ -18,7 +18,7 @@ from pydantic import (
     field_validator,
 )
 
-from .check_modes import CheckMode
+from .check_modes import PIN_POLICY, CheckMode
 from .system_utils import get_default_workers
 
 
@@ -834,6 +834,11 @@ class Config(BaseModel):
         default_factory=PythonPathConfig,
         description="python-path check configuration",
     )
+    pin_policy_mode: CheckMode = Field(
+        default=PIN_POLICY.default_mode,
+        exclude=True,
+        description="Runtime mode for the offline pin policy check",
+    )
 
     @property
     def effective_github_token(self) -> str | None:
@@ -971,10 +976,7 @@ class CLIOptions(BaseModel):
     )
     show_suppressed: bool = Field(
         default=False,
-        description=(
-            "Report suppressed allow-list pins, stderr merges and "
-            "python-path findings"
-        ),
+        description="List findings silenced by a directive",
     )
     allow_list_org: str | None = Field(
         default=None,
@@ -1011,6 +1013,14 @@ class CLIOptions(BaseModel):
             "Treat python-path findings of PPA001 to PPA008, and of PPA011 "
             "to PPA014 in a composite action, as errors"
         ),
+    )
+    pin_policy_mode: CheckMode = Field(
+        default=PIN_POLICY.default_mode,
+        description="Mode given to --pin-policy",
+    )
+    verify_pin_policy: bool = Field(
+        default=False,
+        description="Treat pin policy findings as errors",
     )
     multi_repo: bool = Field(
         default=False,

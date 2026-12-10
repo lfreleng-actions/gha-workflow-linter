@@ -17,6 +17,7 @@ shell code then reads as the literals they are.
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field
 import re
 from typing import TYPE_CHECKING
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING
 import yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable, Iterator
 
 # The parts of a word the reader produces. ``Lit`` is literal text and
 # ``Expr`` a ``${{ }}`` expression; ``Word`` is a sequence of them.
@@ -238,6 +239,82 @@ class YamlFile:
 def split_lines(text: str) -> list[str]:
     """A YAML file's lines, split where PyYAML counts a new line."""
     return LINE_BREAK.split(text)
+
+
+# The columns a scalar covers, open-ended when the end is None.
+Span = tuple[int, int | None]
+
+
+def scalar_spans(roots: Iterable[yaml.Node]) -> dict[int, list[Span]]:
+    """The columns each 0-based line gives to scalar text.
+
+    A ``#`` there is part of a value, not a comment. A block scalar's
+    text starts on the line after its indicator, so a comment after the
+    indicator stays a comment; its span ends at the start of the line
+    after its last line, so the next line is not covered at all.
+    """
+    spans: dict[int, list[Span]] = defaultdict(list)
+    pending = list(roots)
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:  # an alias repeats its anchor's node
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            pending.extend(part for pair in node.value for part in pair)
+        elif isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+        elif isinstance(node, yaml.ScalarNode):
+            first, start = (
+                int(node.start_mark.line),
+                int(node.start_mark.column),
+            )
+            last, end = int(node.end_mark.line), int(node.end_mark.column)
+            if node.style in ("|", ">"):
+                first, start = first + 1, 0
+            if first == last:
+                spans[first].append((start, end))
+                continue
+            spans[first].append((start, None))
+            for line in range(first + 1, last):
+                spans[line].append((0, None))
+            spans[last].append((0, end))
+    return spans
+
+
+def comment_column(line: str, spans: Iterable[Span]) -> int | None:
+    """The column a YAML comment opens on a line, if one does.
+
+    A ``#`` opens one at the start of a line or after blank space,
+    outside any scalar's text. The spans are sorted once and swept in
+    step with the ``#`` columns, so a line of many quoted values costs
+    no more than sorting them.
+    """
+    ordered = sorted(spans, key=lambda span: span[0])
+    position = 0
+    reach = -1  # the furthest end of a span opened so far
+    for index, char in enumerate(line):
+        if char != "#" or (index and line[index - 1] not in " \t"):
+            continue
+        while position < len(ordered) and ordered[position][0] <= index:
+            end = ordered[position][1]
+            reach = max(reach, len(line) if end is None else end)
+            position += 1
+        if index >= reach:
+            return index
+    return None
+
+
+def comment_columns(
+    lines: Iterable[str], roots: Iterable[yaml.Node]
+) -> Iterator[tuple[int, int]]:
+    """Yield 0-based line and column pairs for genuine YAML comments."""
+    spans = scalar_spans(roots)
+    for index, line in enumerate(lines):
+        column = comment_column(line, spans.get(index, ()))
+        if column is not None:
+            yield index, column
 
 
 # The private-use characters the scan uses as markers, here and in

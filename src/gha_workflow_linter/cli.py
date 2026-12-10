@@ -30,7 +30,7 @@ import secrets
 import stat
 import sys
 import textwrap
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypedDict
 
 from rich.logging import RichHandler
 from rich.progress import (
@@ -46,6 +46,7 @@ import typer
 from . import (
     __version__,
     exit_codes,
+    pin_policy_report,
     python_path_report,
     stderr_merge_report,
 )
@@ -64,6 +65,7 @@ from .cache import CachePrimeReport, ValidationCache
 from .check_modes import (
     ACTION_CALLS,
     ALLOW_LIST,
+    PIN_POLICY,
     PYTHON_PATH,
     STDERR_MERGE,
     CheckId,
@@ -105,6 +107,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 
     from .git_ignored import IgnoreScope
+    from .pin_policy import PinPolicyResult
     from .python_path_report import PythonPathResult
     from .stderr_merge import StderrMergeResult
 
@@ -644,6 +647,7 @@ def _apply_check_modes(config: Config, options: CLIOptions) -> None:
         config.python_path.mode = (
             CheckMode.REPORT if config.python_path.enabled else CheckMode.OFF
         )
+    config.pin_policy_mode = PIN_POLICY.validate(options.pin_policy_mode)
 
 
 def _mode_from_action_call_flags(config: Config) -> CheckMode:
@@ -1105,348 +1109,68 @@ def _python_path_fields(mode: CheckMode | None, verify: bool) -> dict[str, Any]:
     return {"python_path_mode": mode, "verify_python_path": verify}
 
 
-@app.command()
-def lint(
-    path: Path | None = typer.Argument(
-        None,
-        help="Path to scan for workflows (default: current directory)",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-        readable=True,
-        resolve_path=True,
-    ),
-    config_file: Path | None = typer.Option(
-        None,
-        "--config",
-        "-c",
-        help="Configuration file path",
-        exists=True,
-        file_okay=True,
-        dir_okay=False,
-        readable=True,
-    ),
-    github_token: str | None = typer.Option(
-        None,
-        "--github-token",
-        help="GitHub API token (or set GITHUB_TOKEN environment variable)",
-        hide_input=True,
-    ),
-    verbose: bool = typer.Option(
-        False,
-        "--verbose",
-        "-v",
-        help="Enable verbose output",
-    ),
-    quiet: bool = typer.Option(
-        False,
-        "--quiet",
-        "-q",
-        help="Suppress all output except errors",
-    ),
-    log_level: LogLevel = typer.Option(
-        LogLevel.INFO,
-        "--log-level",
-        help="Set logging level",
-    ),
-    output_format: str = typer.Option(
-        "text",
-        "--format",
-        "-f",
-        help="Output format (text, json)",
-    ),
-    json_output: Path | None = typer.Option(
-        None,
-        "--json-output",
-        help=_JSON_OUTPUT_HELP,
-    ),
-    fail_on_error: bool = typer.Option(
-        True,
-        "--fail-on-error/--no-fail-on-error",
-        help="Exit with error code if validation failures found",
-    ),
-    parallel: bool = typer.Option(
-        True,
-        "--parallel/--no-parallel",
-        help="Enable parallel processing",
-    ),
-    workers: int | None = typer.Option(
-        None,
-        "--workers",
-        "-j",
-        help="Number of parallel workers (default: auto-detect performance cores)",
-        min=1,
-        max=32,
-    ),
-    exclude: list[str] | None = typer.Option(
-        None,
-        "--exclude",
-        "-e",
-        help="Patterns to exclude (multiples accepted)",
-    ),
-    require_pinned_sha: bool = typer.Option(
-        True,
-        "--require-pinned-sha/--no-require-pinned-sha",
-        help="Require action calls to be pinned to commit SHAs (default: enabled)",
-    ),
-    no_cache: bool = typer.Option(
-        False,
-        "--no-cache",
-        help="Bypass local cache and always validate against remote repositories",
-    ),
-    cache_ttl: int | None = typer.Option(
-        None,
-        "--cache-ttl",
-        help="Override default cache TTL in seconds",
-        min=60,  # minimum 1 minute
-    ),
-    validation_method: ValidationMethod | None = typer.Option(
-        None,
-        "--validation-method",
-        help="Validation method: github-api or git (auto-detected if not specified)",
-    ),
-    action_calls: CheckMode | None = typer.Option(
-        None,
-        "--action-calls",
-        metavar="MODE",
-        help=(
-            "What the action-call check does: off, report, fix or update "
-            "(default: fix). 'fix' repairs references without changing "
-            "which version they name; 'update' also advances them. "
-            "Failing the run is separate: see --verify-action-calls"
-        ),
-    ),
-    auto_fix: bool | None = typer.Option(
-        None,
-        "--auto-fix/--no-auto-fix",
-        help=("(deprecated) Use --action-calls fix or --action-calls report"),
-    ),
-    update_actions: bool | None = typer.Option(
-        None,
-        "--update-actions/--no-update-actions",
-        help=(
-            "(deprecated) Use --action-calls update; the negative form is "
-            "--action-calls fix, or report to disable writes as well"
-        ),
-    ),
-    auto_latest: bool | None = typer.Option(
-        None,
-        "--auto-latest/--no-auto-latest",
-        help=(
-            "(deprecated) Use --action-calls update; the negative form is "
-            "--action-calls fix, or report to disable writes as well"
-        ),
-    ),
-    allow_prerelease: bool | None = typer.Option(
-        None,
-        "--allow-prerelease/--no-allow-prerelease",
-        help="Allow prerelease versions when finding latest versions (default: disabled unless overridden in config)",
-    ),
-    two_space_comments: bool | None = typer.Option(
-        None,
-        "--no-two-space-comments/--two-space-comments",
-        help="Use two spaces before inline comments when fixing (default: enabled unless overridden in config)",
-    ),
-    skip_actions: bool | None = typer.Option(
-        None,
-        "--skip-actions/--no-skip-actions",
-        help="Skip scanning action.yaml/action.yml files (default: disabled unless overridden in config, actions ARE scanned)",
-    ),
-    fix_test_calls: bool | None = typer.Option(
-        None,
-        "--fix-test-calls",
-        help="Enable auto-fixing action calls with 'test' in comments (default: disabled unless overridden in config, test actions are skipped)",
-    ),
-    cooldown: int | None = typer.Option(
-        None,
-        "--cooldown",
-        help=(
-            "Minimum number of days an action release must have been "
-            "available before updating to it, for every action call. When "
-            "unset, the value is read from the repository's "
-            ".github/dependabot.yml cooldown.default-days, and its lists "
-            "apply as Dependabot applies them: a call matching "
-            "cooldown.exclude takes no cooldown, and when cooldown.include "
-            "is not empty only the calls it matches take one (exclude "
-            "wins). Falls back to 0 (no cooldown). Does not "
-            "apply to allow-list pins; see --allow-list-cooldown."
-        ),
-        min=0,
-    ),
-    files: list[str] | None = typer.Option(
-        None,
-        "--files",
-        help="Specific files to scan (supports wildcards, can be specified multiple times)",
-    ),
-    verify_actions: bool = typer.Option(
-        False,
-        "--verify-action-calls",
-        help=(
-            "Treat outdated action calls as errors and exit with status 5. "
-            "Independent of --action-calls: that says what the check does, "
-            "this says how its findings score"
-        ),
-    ),
-    verify_actions_legacy: bool = typer.Option(
-        False,
-        "--verify-actions",
-        help="(deprecated) Use --verify-action-calls",
-    ),
-    allow_list: CheckMode | None = typer.Option(
-        None,
-        "--allow-list",
-        metavar="MODE",
-        # Now requires a value. Bare '--allow-list' was a boolean switch
-        # meaning "enable", and Click cannot express an optional value:
-        # flag_value only applies to a true flag, and is_flag=False makes
-        # the next token the value whatever it looks like. Writing
-        # '--allow-list report' says the same thing, and '--no-allow-list'
-        # still works, so the only invocation affected is a bare
-        # '--allow-list' used to override a config file that disabled the
-        # check.
-        help=(
-            "What the allow-list check does: off, report or update "
-            "(default: report). Advisory unless --verify-allow-list"
-        ),
-    ),
-    no_allow_list: bool = typer.Option(
-        False,
-        "--no-allow-list",
-        help="(deprecated) Use --allow-list off",
-    ),
-    verify_allow_list: bool = typer.Option(
-        False,
-        "--verify-allow-list",
-        help=(
-            "Treat stale allow-list pins as errors and exit with status 3 "
-            "(or 4 if the latest release cannot be resolved)"
-        ),
-    ),
-    update_allow_list: bool = typer.Option(
-        False,
-        "--update-allow-list",
-        help="(deprecated) Use --allow-list update",
-    ),
-    show_suppressed: bool = typer.Option(
-        False,
-        "--show-suppressed",
-        help=(
-            "Report allow-list pins, stderr merges and python-path "
-            "findings silenced by an 'allow-list-pin-ok', "
-            "'stderr-merge-ok' or 'python-path-ok' directive. Never "
-            "affects the exit code"
-        ),
-    ),
-    allow_list_org: str | None = typer.Option(
-        None,
-        "--allow-list-org",
-        help=(
-            "Organisation used to resolve the '@<sha>' allow-list shorthand. "
-            "Inferred from GITHUB_REPOSITORY_OWNER, then the 'upstream' git "
-            "remote, then 'origin', when not given"
-        ),
-    ),
-    allow_list_cooldown: int | None = typer.Option(
-        None,
-        "--allow-list-cooldown",
-        help=(
-            "Minimum number of days an allow-list host release must have "
-            "been available before a pin is stale against it. Independent "
-            "of --cooldown and never read from dependabot.yml; defaults "
-            "to the configuration file, then 0 (no cooldown)."
-        ),
-        min=0,
-    ),
-    stderr_merge: CheckMode | None = _STDERR_MERGE_OPTION,
-    verify_stderr_merge: bool = _VERIFY_STDERR_MERGE_OPTION,
-    floor: StderrMergeConfidence | None = _STDERR_MERGE_MIN_CONFIDENCE_OPTION,
-    python_path: CheckMode | None = _PYTHON_PATH_OPTION,
-    verify_python_path: bool = _VERIFY_PYTHON_PATH_OPTION,
-    multi_repo: bool = typer.Option(
-        False,
-        "--multi-repo",
-        "-M",
-        help=(
-            "Treat PATH as a container of git repositories and visit each "
-            "in turn, sharing one cache across them"
-        ),
-    ),
-    repo_depth: int = typer.Option(
-        1,
-        "--repo-depth",
-        help=(
-            "How many levels below PATH to look for repositories when "
-            "--multi-repo is given"
-        ),
-        min=0,
-    ),
-    _help: bool = typer.Option(
-        False,
-        "--help",
-        callback=help_callback,
-        is_eager=True,
-        help="Show this message and exit",
-    ),
-) -> None:
-    """
-    Scan GitHub Actions workflows and action definitions for invalid action and workflow calls.
+_PIN_POLICY_OPTION = typer.Option(
+    PIN_POLICY.default_mode,
+    "--pin-policy",
+    metavar="MODE",
+    help="Check action pin agreement and copies: off or report (default: report)",
+)
+_VERIFY_PIN_POLICY_OPTION = typer.Option(
+    False,
+    "--verify-pin-policy",
+    help="Fail with status 9 if an unsuppressed pin policy finding remains",
+)
 
-    This tool scans for .github/workflows directories and action.yaml/action.yml files,
-    validating that all 'uses' statements reference valid repositories, branches, tags,
-    or commit SHAs.
 
-    Validation Methods:
-        github-api: Uses GitHub GraphQL API (requires token, faster)
-        git: Uses Git operations (no token required, works with SSH keys)
+class _LintDisplay(NamedTuple):
+    verbose: bool
+    quiet: bool
+    log_level: LogLevel
+    output_format: str
 
-        If --validation-method is not specified, the tool automatically selects:
-        - 'github-api' if a GitHub token is available
-        - 'git' if no token is found (automatic fallback)
 
-    Cache Options:
-        --no-cache: Bypass cache and always validate against remote repositories
-        --cache-ttl: Override default cache TTL (7 days) in seconds
+class _LintTarget(NamedTuple):
+    path: Path | None
+    config_file: Path | None
+    json_output: Path | None
+    files: list[str] | None
+    multi_repo: bool
+    repo_depth: int
 
-    Authentication:
-        github-api reads a token from --github-token, then GITHUB_TOKEN,
-        then 'gh auth token'. git needs no token and uses your existing
-        Git configuration, SSH keys or ssh-agent.
 
-    Examples:
+class _LintFields(TypedDict):
+    path: Path
+    config_file: Path | None
+    verbose: bool
+    quiet: bool
+    output_format: str
+    json_output: Path | None
+    files: list[str] | None
+    multi_repo: bool
+    repo_depth: int
 
-        # Scan current directory (auto-detects validation method)
-        gha-workflow-linter lint
 
-        # Report without touching the working tree
-        gha-workflow-linter lint --action-calls report
+@dataclass
+class _LintSetup:
+    config: Config
+    fields: _LintFields
+    check_modes: dict[str, dict[str, Any]] | None = None
 
-        # Repair references, and advance them to newer releases
-        gha-workflow-linter lint --action-calls update
+    def run(
+        self, options: CLIOptions, github_token: str | None, workers: int | None
+    ) -> int:
+        self.check_modes = _apply_cli_overrides(self.config, options, workers)
+        _resolve_cooldown(self.config, options)
+        return _preflight_and_run(self.config, options, github_token, workers)
 
-        # Fail the run when an action call has fallen behind
-        gha-workflow-linter lint --verify-action-calls
 
-        # Rewrite stale allow-list pins in place
-        gha-workflow-linter lint --allow-list update
-
-        # Force a validation backend
-        gha-workflow-linter lint --validation-method git
-
-        # Use custom config and output JSON
-        gha-workflow-linter lint --config config.yaml --format json
-
-        # Disable SHA pinning requirement
-        gha-workflow-linter lint --no-require-pinned-sha
-
-        # Only update to releases at least 7 days old (supply-chain cooldown)
-        gha-workflow-linter lint --action-calls update --cooldown 7
-
-        # Hold allow-list pins back the same way (default: 0 days)
-        gha-workflow-linter lint --allow-list update --allow-list-cooldown 7
-
-        # Scan specific files, with wildcards
-        gha-workflow-linter lint --files ".github/workflows/*.yml"
-    """
+@contextlib.contextmanager
+def _lint_setup(
+    target: _LintTarget, display: _LintDisplay
+) -> Generator[_LintSetup]:
+    """Settle the read paths and wrap setup and linting in one error boundary."""
+    path, config_file, json_output, files, multi_repo, repo_depth = target
+    verbose, quiet, log_level, output_format = display
     _reject_conflicting_verbosity(
         verbose=verbose,
         quiet=quiet,
@@ -1460,7 +1184,7 @@ def lint(
 
     path = Path.cwd() if path is None else path
 
-    settled_checks: dict[str, dict[str, Any]] | None = None
+    setup: _LintSetup | None = None
     vetted: Path | None = None
 
     try:
@@ -1479,13 +1203,474 @@ def lint(
         # vetting, so the refusal reaches the --json-output file.
         _reject_files_with_multi_repo(files, multi_repo=multi_repo)
 
-        options = CLIOptions(
-            path=path,
-            config_file=config_file,
+        setup = _LintSetup(
+            config,
+            {
+                "path": path,
+                "config_file": config_file,
+                "verbose": verbose,
+                "quiet": quiet,
+                "output_format": output_format,
+                "json_output": vetted,
+                "files": files,
+                "multi_repo": multi_repo,
+                "repo_depth": repo_depth,
+            },
+        )
+        yield setup
+    except typer.Exit:
+        # Re-raise typer.Exit to avoid catching it as a general exception
+        raise
+    except ValidationAbortedError as e:
+        # These errors should already be handled in run_linter, but catch here as fallback
+        logger.error(f"Validation aborted: {e.message}")
+        raise typer.Exit(exit_codes.RUNTIME_ERROR) from None
+    except (ValueError, ConfigurationError) as e:
+        _refuse_configuration(
+            e,
             verbose=verbose,
-            quiet=quiet,
             output_format=output_format,
-            json_output=vetted,
+            multi_repo=multi_repo,
+            path=path,
+            check_modes=setup.check_modes if setup else None,
+            vetted=vetted,
+        )
+    except Exception as e:
+        logger.error(f"Fatal error: {e}")
+        if verbose:
+            logger.exception("Full traceback:")
+        raise typer.Exit(exit_codes.RUNTIME_ERROR) from None
+
+
+class _LintParameters:
+    """Typer metadata for the lint command's arguments and options."""
+
+    path = typer.Argument(
+        None,
+        help="Path to scan for workflows (default: current directory)",
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        readable=True,
+        resolve_path=True,
+    )
+
+    config_file = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Configuration file path",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+    )
+
+    github_token = typer.Option(
+        None,
+        "--github-token",
+        help="GitHub API token (or set GITHUB_TOKEN environment variable)",
+        hide_input=True,
+    )
+
+    verbose = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Enable verbose output",
+    )
+
+    quiet = typer.Option(
+        False,
+        "--quiet",
+        "-q",
+        help="Suppress all output except errors",
+    )
+
+    log_level = typer.Option(
+        LogLevel.INFO,
+        "--log-level",
+        help="Set logging level",
+    )
+
+    output_format = typer.Option(
+        "text",
+        "--format",
+        "-f",
+        help="Output format (text, json)",
+    )
+
+    json_output = typer.Option(
+        None,
+        "--json-output",
+        help=_JSON_OUTPUT_HELP,
+    )
+
+    fail_on_error = typer.Option(
+        True,
+        "--fail-on-error/--no-fail-on-error",
+        help="Exit with error code if validation failures found",
+    )
+
+    parallel = typer.Option(
+        True,
+        "--parallel/--no-parallel",
+        help="Enable parallel processing",
+    )
+
+    workers = typer.Option(
+        None,
+        "--workers",
+        "-j",
+        help="Number of parallel workers (default: auto-detect performance cores)",
+        min=1,
+        max=32,
+    )
+
+    exclude = typer.Option(
+        None,
+        "--exclude",
+        "-e",
+        help="Patterns to exclude (multiples accepted)",
+    )
+
+    require_pinned_sha = typer.Option(
+        True,
+        "--require-pinned-sha/--no-require-pinned-sha",
+        help="Require action calls to be pinned to commit SHAs (default: enabled)",
+    )
+
+    no_cache = typer.Option(
+        False,
+        "--no-cache",
+        help="Bypass local cache and always validate against remote repositories",
+    )
+
+    cache_ttl = typer.Option(
+        None,
+        "--cache-ttl",
+        help="Override default cache TTL in seconds",
+        min=60,  # minimum 1 minute
+    )
+
+    validation_method = typer.Option(
+        None,
+        "--validation-method",
+        help="Validation method: github-api or git (auto-detected if not specified)",
+    )
+
+    action_calls = typer.Option(
+        None,
+        "--action-calls",
+        metavar="MODE",
+        help=(
+            "What the action-call check does: off, report, fix or update "
+            "(default: fix). 'fix' repairs references without changing "
+            "which version they name; 'update' also advances them. "
+            "Failing the run is separate: see --verify-action-calls"
+        ),
+    )
+
+    auto_fix = typer.Option(
+        None,
+        "--auto-fix/--no-auto-fix",
+        help=("(deprecated) Use --action-calls fix or --action-calls report"),
+    )
+
+    update_actions = typer.Option(
+        None,
+        "--update-actions/--no-update-actions",
+        help=(
+            "(deprecated) Use --action-calls update; the negative form is "
+            "--action-calls fix, or report to disable writes as well"
+        ),
+    )
+
+    auto_latest = typer.Option(
+        None,
+        "--auto-latest/--no-auto-latest",
+        help=(
+            "(deprecated) Use --action-calls update; the negative form is "
+            "--action-calls fix, or report to disable writes as well"
+        ),
+    )
+
+    allow_prerelease = typer.Option(
+        None,
+        "--allow-prerelease/--no-allow-prerelease",
+        help="Allow prerelease versions when finding latest versions (default: disabled unless overridden in config)",
+    )
+
+    two_space_comments = typer.Option(
+        None,
+        "--no-two-space-comments/--two-space-comments",
+        help="Use two spaces before inline comments when fixing (default: enabled unless overridden in config)",
+    )
+
+    skip_actions = typer.Option(
+        None,
+        "--skip-actions/--no-skip-actions",
+        help="Skip scanning action.yaml/action.yml files (default: disabled unless overridden in config, actions ARE scanned)",
+    )
+
+    fix_test_calls = typer.Option(
+        None,
+        "--fix-test-calls",
+        help="Enable auto-fixing action calls with 'test' in comments (default: disabled unless overridden in config, test actions are skipped)",
+    )
+
+    cooldown = typer.Option(
+        None,
+        "--cooldown",
+        help=(
+            "Minimum number of days an action release must have been "
+            "available before updating to it, for every action call. When "
+            "unset, the value is read from the repository's "
+            ".github/dependabot.yml cooldown.default-days, and its lists "
+            "apply as Dependabot applies them: a call matching "
+            "cooldown.exclude takes no cooldown, and when cooldown.include "
+            "is not empty only the calls it matches take one (exclude "
+            "wins). Falls back to 0 (no cooldown). Does not "
+            "apply to allow-list pins; see --allow-list-cooldown."
+        ),
+        min=0,
+    )
+
+    files = typer.Option(
+        None,
+        "--files",
+        help="Specific files to scan (supports wildcards, can be specified multiple times)",
+    )
+
+    verify_actions = typer.Option(
+        False,
+        "--verify-action-calls",
+        help=(
+            "Treat outdated action calls as errors and exit with status 5. "
+            "Independent of --action-calls: that says what the check does, "
+            "this says how its findings score"
+        ),
+    )
+
+    verify_actions_legacy = typer.Option(
+        False,
+        "--verify-actions",
+        help="(deprecated) Use --verify-action-calls",
+    )
+
+    allow_list = typer.Option(
+        None,
+        "--allow-list",
+        metavar="MODE",
+        # Now requires a value. Bare '--allow-list' was a boolean switch
+        # meaning "enable", and Click cannot express an optional value:
+        # flag_value only applies to a true flag, and is_flag=False makes
+        # the next token the value whatever it looks like. Writing
+        # '--allow-list report' says the same thing, and '--no-allow-list'
+        # still works, so the only invocation affected is a bare
+        # '--allow-list' used to override a config file that disabled the
+        # check.
+        help=(
+            "What the allow-list check does: off, report or update "
+            "(default: report). Advisory unless --verify-allow-list"
+        ),
+    )
+
+    no_allow_list = typer.Option(
+        False,
+        "--no-allow-list",
+        help="(deprecated) Use --allow-list off",
+    )
+
+    verify_allow_list = typer.Option(
+        False,
+        "--verify-allow-list",
+        help=(
+            "Treat stale allow-list pins as errors and exit with status 3 "
+            "(or 4 if the latest release cannot be resolved)"
+        ),
+    )
+
+    update_allow_list = typer.Option(
+        False,
+        "--update-allow-list",
+        help="(deprecated) Use --allow-list update",
+    )
+
+    show_suppressed = typer.Option(
+        False,
+        "--show-suppressed",
+        help="List findings silenced by a directive. Never affects the exit code",
+    )
+
+    allow_list_org = typer.Option(
+        None,
+        "--allow-list-org",
+        help=(
+            "Organisation used to resolve the '@<sha>' allow-list shorthand. "
+            "Inferred from GITHUB_REPOSITORY_OWNER, then the 'upstream' git "
+            "remote, then 'origin', when not given"
+        ),
+    )
+
+    allow_list_cooldown = typer.Option(
+        None,
+        "--allow-list-cooldown",
+        help=(
+            "Minimum number of days an allow-list host release must have "
+            "been available before a pin is stale against it. Independent "
+            "of --cooldown and never read from dependabot.yml; defaults "
+            "to the configuration file, then 0 (no cooldown)."
+        ),
+        min=0,
+    )
+
+    multi_repo = typer.Option(
+        False,
+        "--multi-repo",
+        "-M",
+        help=(
+            "Treat PATH as a container of git repositories and visit each "
+            "in turn, sharing one cache across them"
+        ),
+    )
+
+    repo_depth = typer.Option(
+        1,
+        "--repo-depth",
+        help=(
+            "How many levels below PATH to look for repositories when "
+            "--multi-repo is given"
+        ),
+        min=0,
+    )
+
+    help = typer.Option(
+        False,
+        "--help",
+        callback=help_callback,
+        is_eager=True,
+        help="Show this message and exit",
+    )
+
+
+_LINT_HELP = """\
+Scan GitHub Actions workflows and action definitions for invalid action and workflow calls.
+
+This tool scans for .github/workflows directories and action.yaml/action.yml files,
+validating that all 'uses' statements reference valid repositories, branches, tags,
+or commit SHAs.
+
+Validation Methods:
+    github-api: Uses GitHub GraphQL API (requires token, faster)
+    git: Uses Git operations (no token required, works with SSH keys)
+
+    If --validation-method is not specified, the tool automatically selects:
+    - 'github-api' if a GitHub token is available
+    - 'git' if no token is found (automatic fallback)
+
+Cache Options:
+    --no-cache: Bypass cache and always validate against remote repositories
+    --cache-ttl: Override default cache TTL (7 days) in seconds
+
+Authentication:
+    github-api reads a token from --github-token, then GITHUB_TOKEN,
+    then 'gh auth token'. git needs no token and uses your existing
+    Git configuration, SSH keys or ssh-agent.
+
+Examples:
+
+    # Scan current directory (auto-detects validation method)
+    gha-workflow-linter lint
+
+    # Report without touching the working tree
+    gha-workflow-linter lint --action-calls report
+
+    # Repair references, and advance them to newer releases
+    gha-workflow-linter lint --action-calls update
+
+    # Fail the run when an action call has fallen behind
+    gha-workflow-linter lint --verify-action-calls
+
+    # Rewrite stale allow-list pins in place
+    gha-workflow-linter lint --allow-list update
+
+    # Force a validation backend
+    gha-workflow-linter lint --validation-method git
+
+    # Use custom config and output JSON
+    gha-workflow-linter lint --config config.yaml --format json
+
+    # Disable SHA pinning requirement
+    gha-workflow-linter lint --no-require-pinned-sha
+
+    # Only update to releases at least 7 days old (supply-chain cooldown)
+    gha-workflow-linter lint --action-calls update --cooldown 7
+
+    # Hold allow-list pins back the same way (default: 0 days)
+    gha-workflow-linter lint --allow-list update --allow-list-cooldown 7
+
+    # Scan specific files, with wildcards
+    gha-workflow-linter lint --files ".github/workflows/*.yml"
+"""
+
+
+@app.command(help=_LINT_HELP)
+def lint(
+    path: Path | None = _LintParameters.path,
+    config_file: Path | None = _LintParameters.config_file,
+    github_token: str | None = _LintParameters.github_token,
+    verbose: bool = _LintParameters.verbose,
+    quiet: bool = _LintParameters.quiet,
+    log_level: LogLevel = _LintParameters.log_level,
+    output_format: str = _LintParameters.output_format,
+    json_output: Path | None = _LintParameters.json_output,
+    fail_on_error: bool = _LintParameters.fail_on_error,
+    parallel: bool = _LintParameters.parallel,
+    workers: int | None = _LintParameters.workers,
+    exclude: list[str] | None = _LintParameters.exclude,
+    require_pinned_sha: bool = _LintParameters.require_pinned_sha,
+    no_cache: bool = _LintParameters.no_cache,
+    cache_ttl: int | None = _LintParameters.cache_ttl,
+    validation_method: ValidationMethod
+    | None = _LintParameters.validation_method,
+    action_calls: CheckMode | None = _LintParameters.action_calls,
+    auto_fix: bool | None = _LintParameters.auto_fix,
+    update_actions: bool | None = _LintParameters.update_actions,
+    auto_latest: bool | None = _LintParameters.auto_latest,
+    allow_prerelease: bool | None = _LintParameters.allow_prerelease,
+    two_space_comments: bool | None = _LintParameters.two_space_comments,
+    skip_actions: bool | None = _LintParameters.skip_actions,
+    fix_test_calls: bool | None = _LintParameters.fix_test_calls,
+    cooldown: int | None = _LintParameters.cooldown,
+    files: list[str] | None = _LintParameters.files,
+    verify_actions: bool = _LintParameters.verify_actions,
+    verify_actions_legacy: bool = _LintParameters.verify_actions_legacy,
+    allow_list: CheckMode | None = _LintParameters.allow_list,
+    no_allow_list: bool = _LintParameters.no_allow_list,
+    verify_allow_list: bool = _LintParameters.verify_allow_list,
+    update_allow_list: bool = _LintParameters.update_allow_list,
+    show_suppressed: bool = _LintParameters.show_suppressed,
+    allow_list_org: str | None = _LintParameters.allow_list_org,
+    allow_list_cooldown: int | None = _LintParameters.allow_list_cooldown,
+    stderr_merge: CheckMode | None = _STDERR_MERGE_OPTION,
+    verify_stderr_merge: bool = _VERIFY_STDERR_MERGE_OPTION,
+    floor: StderrMergeConfidence | None = _STDERR_MERGE_MIN_CONFIDENCE_OPTION,
+    python_path: CheckMode | None = _PYTHON_PATH_OPTION,
+    verify_python_path: bool = _VERIFY_PYTHON_PATH_OPTION,
+    pin_policy: CheckMode = _PIN_POLICY_OPTION,
+    verify_pin_policy: bool = _VERIFY_PIN_POLICY_OPTION,
+    multi_repo: bool = _LintParameters.multi_repo,
+    repo_depth: int = _LintParameters.repo_depth,
+    _help: bool = _LintParameters.help,
+) -> None:
+    display = _LintDisplay(verbose, quiet, log_level, output_format)
+    target = _LintTarget(
+        path, config_file, json_output, files, multi_repo, repo_depth
+    )
+    with _lint_setup(target, display) as setup:
+        options = CLIOptions(
+            **setup.fields,
             fail_on_error=fail_on_error,
             parallel=parallel,
             exclude=exclude,
@@ -1503,7 +1688,6 @@ def lint(
             skip_actions=skip_actions,
             fix_test_calls=fix_test_calls,
             cooldown=cooldown,
-            files=files,
             verify_actions=verify_actions or verify_actions_legacy,
             action_calls_mode=action_calls,
             allow_list_mode=allow_list,
@@ -1515,39 +1699,10 @@ def lint(
             allow_list_cooldown=allow_list_cooldown,
             **_stderr_merge_fields(stderr_merge, verify_stderr_merge, floor),
             **_python_path_fields(python_path, verify_python_path),
-            multi_repo=multi_repo,
-            repo_depth=repo_depth,
+            pin_policy_mode=pin_policy,
+            verify_pin_policy=verify_pin_policy,
         )
-
-        settled_checks = _apply_cli_overrides(config, options, workers)
-        _resolve_cooldown(config, options)
-
-        exit_code = _preflight_and_run(config, options, github_token, workers)
-
-    except typer.Exit:
-        # Re-raise typer.Exit to avoid catching it as a general exception
-        raise
-    except ValidationAbortedError as e:
-        # These errors should already be handled in run_linter, but catch here as fallback
-        logger.error(f"Validation aborted: {e.message}")
-        raise typer.Exit(exit_codes.RUNTIME_ERROR) from None
-    except (ValueError, ConfigurationError) as e:
-        _refuse_configuration(
-            e,
-            verbose=verbose,
-            output_format=output_format,
-            multi_repo=multi_repo,
-            path=path,
-            check_modes=settled_checks,
-            vetted=vetted,
-        )
-    except Exception as e:
-        logger.error(f"Fatal error: {e}")
-        if verbose:
-            logger.exception("Full traceback:")
-        raise typer.Exit(exit_codes.RUNTIME_ERROR) from None
-
-    raise typer.Exit(exit_code)
+        raise typer.Exit(setup.run(options, github_token, workers))
 
 
 @app.command()
@@ -2200,10 +2355,10 @@ def _read_inputs(config: Config, options: CLIOptions) -> set[Path]:
             # The stderr-merge check reads every file named, shell
             # scripts included, which the workflow resolver passes over.
             found |= _gathered(partial(named_files, repository, options.files))
-        else:
-            found |= _gathered(partial(scanner.find_workflow_files, repository))
-            for pattern in widest.allow_list.extra_globs:
-                found |= _gathered(partial(_glob_files, repository, pattern))
+        # Pin policy reads the whole repository even with --files.
+        found |= _gathered(partial(scanner.find_workflow_files, repository))
+        for pattern in widest.allow_list.extra_globs:
+            found |= _gathered(partial(_glob_files, repository, pattern))
         # Read for the cooldown unless one was given; included either
         # way, since a wider set only refuses more.
         found |= _gathered(partial(_dependabot_files, repository))
@@ -3026,6 +3181,7 @@ def _check_modes(
     allow_list_ran: bool,
     stderr_merge_ran: bool = False,
     python_path_ran: bool = False,
+    pin_policy_ran: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Describe what each check was asked to do, and whether it did it.
 
@@ -3046,6 +3202,7 @@ def _check_modes(
         allow_list_ran: Whether the allow-list check executed.
         stderr_merge_ran: Whether the stderr-merge check executed.
         python_path_ran: Whether the python-path check executed.
+        pin_policy_ran: Whether the pin policy check executed.
 
     Returns:
         Per check, the mode it was set to and whether it executed,
@@ -3069,6 +3226,10 @@ def _check_modes(
             "mode": config.python_path.mode.value,
             "ran": python_path_ran,
         },
+        CheckId.PIN_POLICY.value: {
+            "mode": config.pin_policy_mode.value,
+            "ran": pin_policy_ran,
+        },
     }
 
 
@@ -3084,6 +3245,7 @@ def _emit_results(
     rate_limited: bool = False,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> dict[str, Any] | None:
     """Generate and display the scan/validation results.
 
@@ -3101,6 +3263,7 @@ def _emit_results(
             tell that from a clean run.
         stderr_merge: Result of the stderr-merge check, when it ran.
         python_path: Result of the python-path check, when it ran.
+        pin_policy: Result of the pin policy check, when it ran.
 
     Returns:
         The JSON payload when ``collect_json`` is set, so a caller may
@@ -3150,9 +3313,11 @@ def _emit_results(
                 allow_list_ran=allow_list_ran,
                 stderr_merge_ran=stderr_merge is not None,
                 python_path_ran=python_path is not None,
+                pin_policy_ran=pin_policy is not None,
             ),
             stderr_merge=stderr_merge,
             python_path=python_path,
+            pin_policy=pin_policy,
         )
         if not collect_json:
             sink.publish(document)
@@ -3188,6 +3353,9 @@ def _emit_results(
         )
         python_path_report.render_text(
             python_path, show_suppressed=options.show_suppressed
+        )
+        pin_policy_report.render_text(
+            pin_policy, show_suppressed=options.show_suppressed
         )
     return collected
 
@@ -3448,6 +3616,7 @@ def _determine_exit_code(
     rate_limited: bool = False,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> int:
     """Compute the process exit code from fixes and validation errors.
 
@@ -3470,6 +3639,8 @@ def _determine_exit_code(
             Advisory unless ``--verify-stderr-merge``.
         python_path: Result of the python-path check, when it ran.
             Advisory unless ``--verify-python-path``.
+        pin_policy: Result of the pin policy check, when it ran.
+            Advisory unless ``--verify-pin-policy``.
 
     Returns:
         A code from :mod:`gha_workflow_linter.exit_codes`.
@@ -3477,6 +3648,7 @@ def _determine_exit_code(
     codes: list[int] = [
         stderr_merge_report.exit_code(config, stderr_merge),
         python_path_report.exit_code(config, python_path),
+        pin_policy_report.exit_code(pin_policy),
     ]
 
     if rate_limited and _demanded_an_answer(options, config):
@@ -3580,6 +3752,7 @@ class RunOutcome:
         allow_list: Outcome of the allow-list stage, when it ran.
         stderr_merge: Result of the stderr-merge check, when it ran.
         python_path: Result of the python-path check, when it ran.
+        pin_policy: Result of the pin policy check, when it ran.
         files_changed: How many files a fixer rewrote.
         defects: Validation errors left unrepaired, excluding test
             references and anything the auto-fixer rewrote.
@@ -3616,6 +3789,7 @@ class RunOutcome:
     error: str | None = None
     json_payload: dict[str, Any] | None = None
     rate_limited: bool = False
+    pin_policy: PinPolicyResult | None = None
 
 
 def run_linter(
@@ -3676,6 +3850,7 @@ def _short_circuit_document(
     rate_limited: bool,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> dict[str, Any]:
     """Build the JSON document for a run that ended before validating.
 
@@ -3698,6 +3873,7 @@ def _short_circuit_document(
             checkout itself and so runs whatever the workflow scan found.
         python_path: Result of the python-path check, offline in the
             same way.
+        pin_policy: Result of the offline pin policy check.
 
     Returns:
         The document, ready to print or collect.
@@ -3718,9 +3894,11 @@ def _short_circuit_document(
                 allow_list_ran=False,
                 stderr_merge_ran=stderr_merge is not None,
                 python_path_ran=python_path is not None,
+                pin_policy_ran=pin_policy is not None,
             ),
             stderr_merge=stderr_merge,
             python_path=python_path,
+            pin_policy=pin_policy,
         )
 
     validator = ActionCallValidator(config, cache=shared_cache)
@@ -3742,9 +3920,11 @@ def _short_circuit_document(
             allow_list_ran=False,
             stderr_merge_ran=stderr_merge is not None,
             python_path_ran=python_path is not None,
+            pin_policy_ran=pin_policy is not None,
         ),
         stderr_merge=stderr_merge,
         python_path=python_path,
+        pin_policy=pin_policy,
     )
 
 
@@ -3756,11 +3936,12 @@ def _short_circuit_outcome(
     payload: dict[str, Any] | None,
     rate_limited: bool,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> RunOutcome:
     """Finish a run whose workflow scan ended it early.
 
-    The stderr-merge and python-path checks have already run, being
-    offline, so their reports and exit codes still reach the caller.
+    The offline checks have already run, so their reports and exit codes
+    still reach the caller.
 
     Args:
         config: Resolved configuration for this repository.
@@ -3770,6 +3951,7 @@ def _short_circuit_outcome(
         payload: The JSON document, when one was built.
         rate_limited: Whether pre-flight found the API rate-limited.
         python_path: Result of the python-path check, when it ran.
+        pin_policy: Result of the pin policy check, when it ran.
 
     Returns:
         What the run produced.
@@ -3781,14 +3963,19 @@ def _short_circuit_outcome(
         python_path_report.render_text(
             python_path, show_suppressed=options.show_suppressed
         )
+        pin_policy_report.render_text(
+            pin_policy, show_suppressed=options.show_suppressed
+        )
     return RunOutcome(
         exit_code=exit_codes.combine(
             scan_result.exit_code,
             stderr_merge_report.exit_code(config, stderr_merge),
             python_path_report.exit_code(config, python_path),
+            pin_policy_report.exit_code(pin_policy),
         ),
         stderr_merge=stderr_merge,
         python_path=python_path,
+        pin_policy=pin_policy,
         error=scan_result.error,
         json_payload=payload,
         # Recorded even though the ordering in _scan_and_validate
@@ -3802,13 +3989,19 @@ def _short_circuit_outcome(
     )
 
 
+class _OfflineResults(NamedTuple):
+    merges: StderrMergeResult | None
+    runs: PythonPathResult | None
+    pins: PinPolicyResult | None
+
+
 def _finish_short_circuit(
     scanner: WorkflowScanner,
     config: Config,
     options: CLIOptions,
     shared_cache: ValidationCache,
     scan_result: _ScanShortCircuit,
-    offline: tuple[StderrMergeResult | None, PythonPathResult | None],
+    offline: _OfflineResults,
     *,
     collect_json: bool = False,
     rate_limited: bool = False,
@@ -3821,8 +4014,7 @@ def _finish_short_circuit(
         options: Resolved CLI options.
         shared_cache: Cache shared with every other stage.
         scan_result: Why the scan stopped short.
-        offline: Results of the stderr-merge and python-path checks,
-            which ran before the scan.
+        offline: Results of the offline checks, which ran before the scan.
         collect_json: Return the JSON payload on the outcome instead of
             printing it.
         rate_limited: Whether pre-flight found the API rate-limited.
@@ -3830,7 +4022,7 @@ def _finish_short_circuit(
     Returns:
         What the run produced, for aggregation by the caller.
     """
-    merges, runs = offline
+    merges, runs, pin_policy = offline
     payload = None
     sink = _DocumentSink.for_options(options)
     if collect_json or sink.wanted:
@@ -3846,11 +4038,143 @@ def _finish_short_circuit(
             rate_limited,
             merges,
             runs,
+            pin_policy,
         )
         if not collect_json:
             sink.publish(payload)
     return _short_circuit_outcome(
-        config, options, scan_result, merges, payload, rate_limited, runs
+        config,
+        options,
+        scan_result,
+        merges,
+        payload,
+        rate_limited,
+        runs,
+        pin_policy,
+    )
+
+
+def _run_online_stages(
+    config: Config,
+    options: CLIOptions,
+    shared_cache: ValidationCache,
+    validation: _ValidationOutcome,
+    *,
+    rate_limited: bool,
+) -> tuple[_AutoFixOutcome, AllowListOutcome | None]:
+    """Run the fixer and allow-list check only while the API is usable."""
+    if rate_limited:
+        # Both remaining stages reach the GitHub API: the fixer resolves
+        # versions through it, and the allow-list check resolves hosts.
+        # Running them against an API that pre-flight has already found
+        # throttled would issue exactly the requests "Skipping Checks"
+        # promised to avoid, and would turn a throttle into rewrite
+        # failures and unresolved hosts -- findings about the estate,
+        # from a run that never managed to examine it.
+        autofix = _AutoFixOutcome(
+            {}, {"actions_moved": 0, "calls_updated": 0}, {}
+        )
+        allow_list = None
+    else:
+        # '--action-calls off' silences the fixer too: it is the
+        # remediating half of that check, not a stage of its own, so
+        # running it for a check the caller disabled would rewrite files
+        # on behalf of something switched off.
+        autofix = (
+            _run_auto_fix_stage(config, options, shared_cache, validation)
+            if config.action_calls_mode.runs
+            else _AutoFixOutcome(
+                {}, {"actions_moved": 0, "calls_updated": 0}, {}
+            )
+        )
+
+        allow_list = _run_allow_list_stage(config, options, shared_cache)
+
+    return autofix, allow_list
+
+
+class _ReportContext(NamedTuple):
+    config: Config
+    options: CLIOptions
+    scanner: WorkflowScanner
+    collect_json: bool
+    rate_limited: bool
+
+
+def _finish_validation(
+    context: _ReportContext,
+    validation: _ValidationOutcome,
+    autofix: _AutoFixOutcome,
+    allow_list: AllowListOutcome | None,
+    offline: _OfflineResults,
+) -> RunOutcome:
+    """Publish validation results and record the repository's outcome."""
+    config, options, scanner, collect_json, rate_limited = context
+    merges, runs, pins = offline
+    payload = _emit_results(
+        options,
+        scanner,
+        validation,
+        autofix,
+        config,
+        allow_list,
+        collect_json=collect_json,
+        rate_limited=rate_limited,
+        stderr_merge=merges,
+        python_path=runs,
+        pin_policy=pins,
+    )
+
+    # Report outdated actions when auto-fix repaired validation errors but
+    # version bumps were only detected, not applied. This is presentation
+    # only: it must not short-circuit exit-code determination, or a real
+    # defect elsewhere in the run would be masked (and the exit code would
+    # depend on --quiet, which also gates this block).
+    if (
+        autofix.stale_actions_summary
+        and not config.update_actions
+        and not options.quiet
+    ):
+        _display_stale_actions_from_summary(
+            autofix.stale_actions_summary, options
+        )
+
+    repaired = _repaired_locations(autofix)
+
+    return RunOutcome(
+        exit_code=_determine_exit_code(
+            options,
+            validation,
+            autofix,
+            config,
+            allow_list,
+            rate_limited=rate_limited,
+            stderr_merge=merges,
+            python_path=runs,
+            pin_policy=pins,
+        ),
+        allow_list=allow_list,
+        stderr_merge=merges,
+        python_path=runs,
+        pin_policy=pins,
+        files_changed=sum(
+            1
+            for changes in autofix.fixed_files.values()
+            if any(change.get("skipped") != "true" for change in changes)
+        ),
+        defects=sum(
+            1
+            for error in validation.validation_errors
+            if not has_test_comment(error.action_call)
+            and (error.file_path, error.action_call.line_number) not in repaired
+        ),
+        outdated=sum(
+            len(items) for items in autofix.stale_actions_summary.values()
+        ),
+        write_failures=len(autofix.write_failures),
+        autofix_error=autofix.stage_error,
+        json_payload=payload,
+        rate_limited=rate_limited,
     )
 
 
@@ -3884,8 +4208,11 @@ def _run_one_repository(
 
     # Offline, so it runs before the workflow scan can short-circuit: a
     # repository with shell scripts and no workflows still gets checked.
-    merges = stderr_merge_report.run_stage(config, options, scanner)
-    runs = python_path_report.run_stage(config, options, scanner)
+    offline = _OfflineResults(
+        stderr_merge_report.run_stage(config, options, scanner),
+        python_path_report.run_stage(config, options, scanner),
+        pin_policy_report.run_stage(config, options, scanner),
+    )
 
     scan_result = _scan_and_validate(
         config, options, scanner, shared_cache, rate_limited=rate_limited
@@ -3897,100 +4224,25 @@ def _run_one_repository(
             options,
             shared_cache,
             scan_result,
-            (merges, runs),
+            offline,
             collect_json=collect_json,
             rate_limited=rate_limited,
         )
-    validation = scan_result
-
-    if rate_limited:
-        # Both remaining stages reach the GitHub API: the fixer resolves
-        # versions through it, and the allow-list check resolves hosts.
-        # Running them against an API that pre-flight has already found
-        # throttled would issue exactly the requests "Skipping Checks"
-        # promised to avoid, and would turn a throttle into rewrite
-        # failures and unresolved hosts -- findings about the estate,
-        # from a run that never managed to examine it.
-        autofix = _AutoFixOutcome(
-            {}, {"actions_moved": 0, "calls_updated": 0}, {}
-        )
-        allow_list = None
-    else:
-        # '--action-calls off' silences the fixer too: it is the
-        # remediating half of that check, not a stage of its own, so
-        # running it for a check the caller disabled would rewrite files
-        # on behalf of something switched off.
-        autofix = (
-            _run_auto_fix_stage(config, options, shared_cache, validation)
-            if config.action_calls_mode.runs
-            else _AutoFixOutcome(
-                {}, {"actions_moved": 0, "calls_updated": 0}, {}
-            )
-        )
-
-        allow_list = _run_allow_list_stage(config, options, shared_cache)
-
-    payload = _emit_results(
-        options,
-        scanner,
-        validation,
-        autofix,
-        config,
-        allow_list,
-        collect_json=collect_json,
-        rate_limited=rate_limited,
-        stderr_merge=merges,
-        python_path=runs,
+    autofix, allow_list = _run_online_stages(
+        config, options, shared_cache, scan_result, rate_limited=rate_limited
     )
-
-    # Report outdated actions when auto-fix repaired validation errors but
-    # version bumps were only detected, not applied. This is presentation
-    # only: it must not short-circuit exit-code determination, or a real
-    # defect elsewhere in the run would be masked (and the exit code would
-    # depend on --quiet, which also gates this block).
-    if (
-        autofix.stale_actions_summary
-        and not config.update_actions
-        and not options.quiet
+    if offline.pins is not None and (
+        autofix.fixed_files or (allow_list and allow_list.fixed_count)
     ):
-        _display_stale_actions_from_summary(
-            autofix.stale_actions_summary, options
+        offline = offline._replace(
+            pins=pin_policy_report.run_stage(config, options, scanner)
         )
-
-    repaired = _repaired_locations(autofix)
-
-    return RunOutcome(
-        exit_code=_determine_exit_code(
-            options,
-            validation,
-            autofix,
-            config,
-            allow_list,
-            rate_limited=rate_limited,
-            stderr_merge=merges,
-            python_path=runs,
-        ),
-        allow_list=allow_list,
-        stderr_merge=merges,
-        python_path=runs,
-        files_changed=sum(
-            1
-            for changes in autofix.fixed_files.values()
-            if any(change.get("skipped") != "true" for change in changes)
-        ),
-        defects=sum(
-            1
-            for error in validation.validation_errors
-            if not has_test_comment(error.action_call)
-            and (error.file_path, error.action_call.line_number) not in repaired
-        ),
-        outdated=sum(
-            len(items) for items in autofix.stale_actions_summary.values()
-        ),
-        write_failures=len(autofix.write_failures),
-        autofix_error=autofix.stage_error,
-        json_payload=payload,
-        rate_limited=rate_limited,
+    return _finish_validation(
+        _ReportContext(config, options, scanner, collect_json, rate_limited),
+        scan_result,
+        autofix,
+        allow_list,
+        offline,
     )
 
 
@@ -4470,8 +4722,8 @@ def _incomplete_status(outcome: RunOutcome) -> str | None:
     repository that was examined and found clean from one that was
     never examined. A rate-limited run did not run the checks; an
     unresolved host left the allow-list check incomplete; and a
-    stderr-merge or python-path scan that recorded problems could not
-    read a file, or failed outright. In each case the empty counts
+    offline check that recorded problems could not read a file, or
+    failed outright. In each case the empty counts
     beside the label say nothing, and ``clean`` or ``findings`` on a
     row of zeros would tell the reader the opposite of what happened.
 
@@ -4485,8 +4737,13 @@ def _incomplete_status(outcome: RunOutcome) -> str | None:
         return "[red]rate-limited[/red]"
     if outcome.allow_list and outcome.allow_list.unresolved:
         return "[red]unresolved[/red]"
-    if (outcome.stderr_merge and outcome.stderr_merge.problems) or (
-        outcome.python_path and outcome.python_path.problems
+    if any(
+        report is not None and report.problems
+        for report in (
+            outcome.stderr_merge,
+            outcome.python_path,
+            outcome.pin_policy,
+        )
     ):
         return "[red]scan failed[/red]"
     return None
@@ -4514,8 +4771,8 @@ def _sweep_status(outcome: RunOutcome) -> str:
     gives the reader no way to tell the two apart. A rate-limited
     repository gets one for the same reason, and is read from the
     recorded state rather than the exit code, since an advisory run
-    reports success however little it managed to check. A stderr-merge
-    or python-path scan that recorded problems is labelled
+    reports success however little it managed to check. An offline
+    check that recorded problems is labelled
     ``scan failed`` for the same reason, with or without ``--verify-*``.
 
     Args:
@@ -4540,6 +4797,7 @@ def _sweep_status(outcome: RunOutcome) -> str:
         or outcome.autofix_error
         or (outcome.stderr_merge and outcome.stderr_merge.enforced())
         or (outcome.python_path and outcome.python_path.enforced())
+        or (outcome.pin_policy and outcome.pin_policy.has_findings())
     ):
         return "[yellow]findings[/yellow]"
 
@@ -5057,6 +5315,7 @@ def build_json_results(
     check_modes: Mapping[str, dict[str, Any]] | None = None,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> dict[str, Any]:
     """
     Build the JSON results document for one repository.
@@ -5088,6 +5347,8 @@ def build_json_results(
         python_path: Result of the python-path check. The
             ``python_path`` key is always present, with
             ``checked: false`` when the check did not run.
+        pin_policy: Result of the pin policy check, reported with the same
+            ``checked`` contract under ``pin_policy``.
 
     Returns:
         The results as a JSON-serialisable mapping.
@@ -5134,6 +5395,7 @@ def build_json_results(
         result.update(build_allow_list_json(allow_list, root=scan_path))
     result.update(stderr_merge_report.build_json(stderr_merge))
     result.update(python_path_report.build_json(python_path))
+    result.update(pin_policy_report.build_json(pin_policy))
 
     return result
 
@@ -5149,6 +5411,7 @@ def output_json_results(
     check_modes: Mapping[str, dict[str, Any]] | None = None,
     stderr_merge: StderrMergeResult | None = None,
     python_path: PythonPathResult | None = None,
+    pin_policy: PinPolicyResult | None = None,
 ) -> None:
     """
     Output results in JSON format.
@@ -5165,6 +5428,7 @@ def output_json_results(
         check_modes: Each check's mode, by check name
         stderr_merge: Result of the stderr-merge check, when it ran
         python_path: Result of the python-path check, when it ran
+        pin_policy: Result of the pin policy check, when it ran
     """
     result = build_json_results(
         scan_summary,
@@ -5176,6 +5440,7 @@ def output_json_results(
         check_modes=check_modes,
         stderr_merge=stderr_merge,
         python_path=python_path,
+        pin_policy=pin_policy,
     )
 
     # Use plain print() to avoid Rich formatting/ANSI codes in JSON output

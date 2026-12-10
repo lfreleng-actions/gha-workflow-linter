@@ -169,6 +169,11 @@ class TestCapabilityIsDeclaredNotImplied:
         assert PYTHON_PATH.default_mode is CheckMode.REPORT
         assert PYTHON_PATH.choices == ("off", "report")
 
+    def test_pin_policy_reports_by_default(self) -> None:
+        spec = spec_for(CheckId("pin-policy"))
+        assert spec.default_mode is CheckMode.REPORT
+        assert spec.choices == ("off", "report")
+
     def test_choices_follow_ladder_order(self) -> None:
         """Not alphabetical: the help text should read as a ladder."""
         assert ACTION_CALLS.choices == ("off", "report", "fix", "update")

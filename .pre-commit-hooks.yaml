@@ -61,3 +61,29 @@
     - --verify-python-path
   always_run: false
   require_serial: true
+
+- id: gha-pin-policy
+  name: GitHub Actions pin policy
+  description: >-
+    Check action pin agreement and detect copies in tracked text.
+    Runs offline and scans the whole repository.
+  entry: gha-workflow-linter
+  language: python
+  types: [text]
+  pass_filenames: false
+  args:
+    - lint
+    - .
+    - --action-calls
+    - "off"
+    - --allow-list
+    - "off"
+    - --stderr-merge
+    - "off"
+    - --python-path
+    - "off"
+    - --pin-policy
+    - report
+    - --verify-pin-policy
+  always_run: false
+  require_serial: true

@@ -101,6 +101,7 @@ import yaml
 from .allow_list_spec import (
     DEFAULT_FILENAME,
     SpecError,
+    parse_spec,
     resolve_spec,
     split_comment,
 )
@@ -760,6 +761,8 @@ class AllowListScanner:
         workflow_org: Org owning the workflow being scanned.
         key_patterns: Key-name patterns for the recogniser predicate.
         filename: Conventional allow-list filename.
+        unresolved_org_refs: Shorthand refs skipped in the last file
+            because the workflow org was unknown, as (1-based line, ref) pairs.
 
     Note:
         ``workflow_org`` is not optional in practice. The shorthand
@@ -795,6 +798,7 @@ class AllowListScanner:
             DEFAULT_KEY_PATTERNS if key_patterns is None else key_patterns
         )
         self.filename = filename
+        self.unresolved_org_refs: set[tuple[int, str]] = set()
         self.logger = logging.getLogger(__name__)
         self._scanner = WorkflowScanner(config)
 
@@ -809,6 +813,7 @@ class AllowListScanner:
             cannot be read, is not valid YAML, is empty, or holds no
             recognised coordinate. Never raises for a bad file.
         """
+        self.unresolved_org_refs.clear()
         root = self._scanner.compose_workflow_file(file_path)
         if root is None:
             return []
@@ -903,6 +908,8 @@ class AllowListScanner:
         try:
             spec = resolve_spec(text, workflow_org=self.workflow_org)
         except SpecError as error:
+            if not self.workflow_org:
+                self._record_unresolved_org(candidate, text)
             self.logger.debug(f"Skipping {key}: not a config spec ({error})")
             return None
 
@@ -927,6 +934,24 @@ class AllowListScanner:
 
         self.logger.debug(f"Skipping {key}: parses as a spec but {reason}")
         return None
+
+    def _record_unresolved_org(self, candidate: _Candidate, text: str) -> None:
+        """Retain recognised shorthand refs without changing scan results."""
+        try:
+            parts = parse_spec(split_comment(text.strip())[0])
+        except SpecError:
+            # The original resolution error is logged by the caller.
+            return
+        if parts.repospec.strip("/") or not parts.ref:
+            return
+        if (
+            candidate.anchored
+            or _matches_key_pattern(candidate.key_name, self.key_patterns)
+            or parts.subpath.rsplit("/", 1)[-1] == self.filename
+        ):
+            self.unresolved_org_refs.add(
+                (candidate.node.start_mark.line + 1, parts.ref)
+            )
 
     def _lexical_context(
         self,

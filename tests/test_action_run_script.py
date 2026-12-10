@@ -1077,6 +1077,28 @@ def _python_path_finding(
     }
 
 
+class TestPinPolicy:
+    """Pin policy inputs reach the CLI and preserve its enforcement status."""
+
+    def test_inputs_and_exit_code(self, run_action: Any) -> None:
+        result = run_action(
+            {"pin-policy": "report", "verify-pin-policy": "true"},
+            exit_status=9,
+        )
+
+        assert result.value_of("--pin-policy") == "report"
+        assert "--verify-pin-policy" in result.args
+        assert result.returncode == 9
+        assert "exit status 9" in result.summary
+
+    def test_invalid_mode_is_refused(self, run_action: Any) -> None:
+        result = run_action({"pin-policy": "sometimes"})
+
+        assert result.returncode == 2
+        assert result.invocations == []
+        assert "'pin-policy' must be off or report" in result.stdout
+
+
 class TestPythonPath:
     """Inputs reach the linter; findings reach the reader."""
 

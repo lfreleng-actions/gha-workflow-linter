@@ -72,6 +72,12 @@ class TestParseTrailingComment:
         assert found.directives == frozenset({Directive.PYTHON_PATH_OK})
         assert found.reason == "why"
 
+    def test_pin_policy_directive_uses_the_shared_reason_grammar(self) -> None:
+        parsed = parse_trailing_comment("# v1.0.0 pin-policy-ok -- deliberate")
+        assert parsed.version == "v1.0.0"
+        assert parsed.directives == frozenset({Directive("pin-policy-ok")})
+        assert parsed.reason == "deliberate"
+
     def test_none_comment(self) -> None:
         """``None`` parses to a wholly empty result."""
         parsed = parse_trailing_comment(None)

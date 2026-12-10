@@ -30,9 +30,11 @@ Code  Name                      Meaning
                                 to PPA014 in a composite action, remains.
 8     STDERR_MERGE_FOUND        ``--verify-stderr-merge`` and stderr-merge
                                 findings at or above the floor remain.
+9     PIN_POLICY_FOUND          ``--verify-pin-policy`` and an unsuppressed
+                                pin policy finding remains.
 ===== ========================= ================================================
 
-Precedence is ``6 > 4 > 3 > 5 > 7 > 8 > 1 > 0``. An infrastructure failure
+Precedence is ``6 > 4 > 3 > 5 > 7 > 8 > 9 > 1 > 0``. An infrastructure failure
 must never be reported as a clean-or-stale result, and a condition the caller
 specifically asked about must not be masked by the generic ``1``.
 """
@@ -105,6 +107,9 @@ STDERR_MERGE_FOUND: Final = 8
 or above the confidence floor remain.
 """
 
+PIN_POLICY_FOUND: Final = 9
+"""``--verify-pin-policy`` was requested and a pin policy finding remains."""
+
 
 # Ordered most to least significant. The first condition that holds
 # decides the exit code. RATE_LIMITED leads: every code below it
@@ -117,6 +122,7 @@ _PRECEDENCE: Final[tuple[int, ...]] = (
     ACTIONS_OUTDATED,
     PYTHON_PATH_FOUND,
     STDERR_MERGE_FOUND,
+    PIN_POLICY_FOUND,
     DEFECTS_FOUND,
     SUCCESS,
 )
@@ -168,6 +174,7 @@ _DESCRIPTIONS: Final[dict[int, str]] = {
     RATE_LIMITED: "Rate-limited; requested work did not run",
     PYTHON_PATH_FOUND: "Python run takes in workspace files",
     STDERR_MERGE_FOUND: "Stderr merged into output used as data",
+    PIN_POLICY_FOUND: "Action pins disagree or a pin was copied",
 }
 
 
@@ -177,6 +184,7 @@ __all__ = [
     "ALLOW_LIST_UNRESOLVED",
     "CLI_USAGE_ERROR",
     "DEFECTS_FOUND",
+    "PIN_POLICY_FOUND",
     "PYTHON_PATH_FOUND",
     "RATE_LIMITED",
     "RUNTIME_ERROR",

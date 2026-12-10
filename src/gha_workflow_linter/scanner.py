@@ -67,6 +67,7 @@ class WorkflowScanner:
         """
         self.config = config
         self.logger = logging.getLogger(__name__)
+        self.discovery_problems: list[str] = []
         self._patterns = ActionCallPatterns()
         # Memoises "is this directory a repository root?" for the life of
         # the scanner; a deep tree asks about the same ancestors often.
@@ -122,23 +123,30 @@ class WorkflowScanner:
 
         total_files = 0
         for workflow_dir in workflow_dirs:
-            if not workflow_dir.exists() or not workflow_dir.is_dir():
+            if (
+                not workflow_dir.exists()
+                or not workflow_dir.is_dir()
+                or not self._listable(workflow_dir)
+            ):
                 continue
 
             for ext in self.config.scan_extensions:
                 pattern = f"*{ext}"
                 for workflow_file in workflow_dir.glob(pattern):
+                    if self._should_exclude_file(workflow_file):
+                        self.logger.debug(f"Excluding file: {workflow_file}")
+                        continue
                     # Judged component by component rather than as a
                     # walk path: a tracked .github/workflows link can
                     # lead into an ignored node_modules, whose files
                     # only the destination's rules cover.
-                    if ignored.ignores(workflow_file):
+                    if ignored.ignores(
+                        workflow_file,
+                        on_link_error=self.discovery_problems.append,
+                    ):
                         self.logger.debug(
-                            f"Skipping gitignored file: {workflow_file}"
+                            f"Skipping ignored or unresolved file: {workflow_file}"
                         )
-                        continue
-                    if self._should_exclude_file(workflow_file):
-                        self.logger.debug(f"Excluding file: {workflow_file}")
                         continue
 
                     total_files += 1
@@ -154,10 +162,6 @@ class WorkflowScanner:
         # Look for action.yaml/action.yml files (unless skip_actions is enabled)
         if not self.config.skip_actions:
             for action_file in self._find_action_files(root_path):
-                if self._should_exclude_file(action_file):
-                    self.logger.debug(f"Excluding file: {action_file}")
-                    continue
-
                 total_files += 1
                 if progress and task_id:
                     progress.update(
@@ -218,8 +222,11 @@ class WorkflowScanner:
             Args:
                 error: The failure.
             """
-            self.logger.warning(
-                f"Error scanning directory {root_path}: {error}"
+            self._report_directory_error(
+                Path(os.fsdecode(error.filename))
+                if error.filename is not None
+                else None,
+                f"Error scanning directory {root_path}: {error}",
             )
 
         for directory, subdirectories, files in os.walk(
@@ -268,16 +275,20 @@ class WorkflowScanner:
         workflow_dirs: set[Path] = set()
         scope = self.ignored_paths(root_path)
         for directory, subdirectories, _files in self._walk(root_path):
-            if ".github" in subdirectories:
-                workflows = directory / ".github" / "workflows"
-                # An ignored workflows link, or a tracked one leading into
-                # an ignored directory, must not be listed: the walk
-                # prunes neither, since this path is built from the level
-                # above and links are not followed.
-                if self._is(workflows, stat.S_ISDIR) and not scope.ignores(
-                    workflows
-                ):
-                    workflow_dirs.add(workflows)
+            if ".github" not in subdirectories:
+                continue
+            workflows = directory / ".github" / "workflows"
+            if scope.ignores(
+                workflows,
+                on_link_error=(
+                    None
+                    if self._should_exclude_file(workflows, directory=True)
+                    else self.discovery_problems.append
+                ),
+            ):
+                continue
+            if self._is(workflows, stat.S_ISDIR):
+                workflow_dirs.add(workflows)
         return workflow_dirs
 
     def _is(self, path: Path, kind: Callable[[int], bool]) -> bool:
@@ -288,7 +299,9 @@ class WorkflowScanner:
         ``is_file`` raise from it before Python 3.14 where a parent cannot
         be searched, and answer False silently from 3.14. Here the path
         is passed over and logged on every version, rather than ending
-        the scan.
+        the scan. An existing broken link is recorded as unreadable for
+        verification, not treated as an absent optional discovery path,
+        unless ``--exclude`` takes it out of scope.
 
         Args:
             path: Path to test, following links.
@@ -300,10 +313,50 @@ class WorkflowScanner:
         try:
             mode = path.stat().st_mode
         except OSError as error:
-            if error.errno not in _ABSENT:
-                self.logger.warning(f"Cannot read {path}: {error}")
+            if error.errno not in _ABSENT or path.is_symlink():
+                problem = f"Cannot read {path}: {error}"
+                if not self._should_exclude_file(
+                    path, directory=kind is stat.S_ISDIR
+                ):
+                    self.discovery_problems.append(problem)
+                if error.errno not in _ABSENT:
+                    self.logger.warning(problem)
             return False
         return kind(mode)
+
+    def _listable(self, directory: Path) -> bool:
+        """Report whether a directory can be listed, logging one it cannot.
+
+        ``Path.glob`` drops a listing error without a word, and the walk
+        does not follow a ``.github/workflows`` link, so a linked
+        directory that can be searched but not read would otherwise look
+        empty to every caller.
+
+        Args:
+            directory: Directory to list, following links.
+
+        Returns:
+            True when the directory can be listed.
+        """
+        try:
+            with os.scandir(directory):
+                pass
+        except OSError as error:
+            self._report_directory_error(
+                directory, f"Cannot list {directory}: {error}"
+            )
+            return False
+        return True
+
+    def _report_directory_error(
+        self, directory: Path | None, problem: str
+    ) -> None:
+        """Warn about listing failures but do not enforce excluded subtrees."""
+        if directory is None or not self._should_exclude_file(
+            directory, directory=True
+        ):
+            self.discovery_problems.append(problem)
+        self.logger.warning(problem)
 
     def _is_repository_root(self, path: Path) -> bool:
         """Report whether a directory is the root of a Git repository.
@@ -331,7 +384,8 @@ class WorkflowScanner:
         Find all action.yaml and action.yml files in directory tree.
 
         One walk serves every configured extension, and each file is
-        yielded as it is found.
+        yielded as it is found. Excluded and gitignored files are left
+        out before they are probed.
 
         Args:
             root_path: Root directory to scan
@@ -350,17 +404,21 @@ class WorkflowScanner:
                     continue
                 action_file = directory / name
                 # Paths under .github/workflows are workflow files.
-                if self._is_in_workflows_dir(action_file) or not self._is(
-                    action_file, stat.S_ISREG
-                ):
+                if self._is_in_workflows_dir(action_file):
                     continue
-                # Judged component by component, and a link where it
-                # lands too: a tracked action.yml link can point into an
-                # ignored node_modules.
-                if scope.ignores(action_file):
+                if self._should_exclude_file(action_file):
+                    self.logger.debug(f"Excluding file: {action_file}")
+                    continue
+                # Judge the full link chain before probing: an ignored
+                # target may be missing or cyclic.
+                if scope.ignores(
+                    action_file, on_link_error=self.discovery_problems.append
+                ):
                     self.logger.debug(
-                        f"Skipping gitignored file: {action_file}"
+                        f"Skipping ignored or unresolved file: {action_file}"
                     )
+                    continue
+                if not self._is(action_file, stat.S_ISREG):
                     continue
                 self.logger.debug(f"Found action file: {action_file}")
                 yield action_file
@@ -381,12 +439,20 @@ class WorkflowScanner:
             for i in range(len(parts) - 1)
         )
 
-    def _should_exclude_file(self, file_path: Path) -> bool:
+    def _should_exclude_file(
+        self,
+        file_path: Path,
+        *,
+        relative_path: Path | None = None,
+        directory: bool = False,
+    ) -> bool:
         """
         Check if file should be excluded based on patterns.
 
         Args:
             file_path: File path to check
+            relative_path: Also check this repository-relative POSIX path
+            directory: Also match patterns ending in the path separator.
 
         Returns:
             True if file should be excluded
@@ -395,11 +461,17 @@ class WorkflowScanner:
             return False
 
         file_str = str(file_path)
-        for pattern in self.config.exclude_patterns:
-            if pattern in file_str:
-                return True
-
-        return False
+        relative_str = (
+            relative_path.as_posix() if relative_path is not None else ""
+        )
+        if directory:
+            file_str += os.sep
+            if relative_str:
+                relative_str += "/"
+        return any(
+            pattern in file_str or pattern in relative_str
+            for pattern in self.config.exclude_patterns
+        )
 
     def parse_workflow_file(self, file_path: Path) -> dict[int, ActionCall]:
         """

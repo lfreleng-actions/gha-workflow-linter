@@ -19,10 +19,10 @@ from gha_workflow_linter.python_path import _engine
 from gha_workflow_linter.python_path_report import (
     PythonPathFinding,
     PythonPathResult,
-    _yaml_comment,
     comments,
     scan_repository,
 )
+from gha_workflow_linter.shell._yaml import comment_column
 from tests.conftest import strip_ansi
 
 if TYPE_CHECKING:
@@ -498,7 +498,7 @@ def test_yaml_comment_sweeps_spans_in_any_order(
         spans: The columns scalars cover on it.
         column: The column the comment opens at, if any.
     """
-    assert _yaml_comment(line, spans) == column
+    assert comment_column(line, spans) == column
 
 
 ALIASED = _steps(

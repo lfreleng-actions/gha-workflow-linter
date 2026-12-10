@@ -166,6 +166,16 @@ inputs:
       Without this the findings are advisory only.
     required: false
     default: "false"
+  pin-policy:
+    description: >
+      Check action pin agreement and copies in tracked text.
+      Choose off or report; the default is report.
+    required: false
+  verify-pin-policy:
+    description: >
+      Fail with exit status 9 if an unsuppressed pin policy finding remains.
+    required: false
+    default: "false"
 
 outputs:
   errors-found:
@@ -327,6 +337,8 @@ runs:
         INPUT_VERIFY_STDERR_MERGE: ${{ inputs.verify-stderr-merge }}
         INPUT_PYTHON_PATH: ${{ inputs.python-path }}
         INPUT_VERIFY_PYTHON_PATH: ${{ inputs.verify-python-path }}
+        INPUT_PIN_POLICY: ${{ inputs.pin-policy }}
+        INPUT_VERIFY_PIN_POLICY: ${{ inputs.verify-pin-policy }}
       run: |
         # The trusted interpreter, by path and isolated (-I): neither a
         # console script looked up on PATH nor PYTHONPATH, PYTHONHOME or
@@ -559,6 +571,22 @@ runs:
 
         if [[ "$INPUT_VERIFY_PYTHON_PATH" == "true" ]]; then
           args+=(--verify-python-path)
+        fi
+
+        case "$INPUT_PIN_POLICY" in
+          "") ;;
+          off | report | fix | update)
+            args+=(--pin-policy "$INPUT_PIN_POLICY")
+            ;;
+          *)
+            echo "::error title=Invalid input::'pin-policy' must be" \
+              "off or report, not '$(command_data "$INPUT_PIN_POLICY")'"
+            exit 2
+            ;;
+        esac
+
+        if [[ "$INPUT_VERIFY_PIN_POLICY" == "true" ]]; then
+          args+=(--verify-pin-policy)
         fi
 
         # Run the linter, once. Its status is kept, not acted on at once:

@@ -1128,18 +1128,24 @@ class TestPatternSelectionLeavesOutIgnoredFiles:
         judged: list[Path] = []
         real_ignores = IgnoreScope.ignores
 
-        def recording(self: IgnoreScope, path: Path) -> bool:
+        def recording(
+            self: IgnoreScope,
+            path: Path,
+            *,
+            on_link_error: Callable[[str], None] | None = None,
+        ) -> bool:
             """Record a judgement, then make it.
 
             Args:
                 self: The scope.
                 path: The path judged.
+                on_link_error: The optional link error reporter.
 
             Returns:
                 The real answer.
             """
             judged.append(path)
-            return real_ignores(self, path)
+            return real_ignores(self, path, on_link_error=on_link_error)
 
         monkeypatch.setattr(IgnoreScope, "ignores", recording)
         files = scanner.resolve_specific_files(
