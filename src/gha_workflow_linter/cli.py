@@ -98,6 +98,7 @@ from .models import (
     ValidationResult,
 )
 from .multi_repo import find_repositories, is_repository
+from .pin_policy import repository_root as pin_policy_root
 from .scanner import WorkflowScanner
 from .stderr_merge import named_files
 from .system_utils import get_default_workers
@@ -1113,12 +1114,12 @@ _PIN_POLICY_OPTION = typer.Option(
     PIN_POLICY.default_mode,
     "--pin-policy",
     metavar="MODE",
-    help="Check action pin agreement and copies: off or report (default: report)",
+    help="Check pins against repository policy: off or report (default: report)",
 )
 _VERIFY_PIN_POLICY_OPTION = typer.Option(
     False,
     "--verify-pin-policy",
-    help="Fail with status 9 if an unsuppressed pin policy finding remains",
+    help="Fail with status 9 on unsuppressed findings or an invalid policy file",
 )
 
 
@@ -2339,6 +2340,15 @@ def _read_inputs(config: Config, options: CLIOptions) -> set[Path]:
     if options.multi_repo:
         with contextlib.suppress(*_DISCOVERY_ERRORS):
             roots = find_repositories(options.path, depth=options.repo_depth)
+    discovery_roots = set(roots)
+    if config.pin_policy_mode.runs:
+        for repository in roots:
+            with contextlib.suppress(*_DISCOVERY_ERRORS):
+                discovery_roots.add(
+                    pin_policy_root(
+                        repository, timeout=config.git.timeout_seconds
+                    )
+                )
     found: set[Path] = set()
     for repository in roots:
         # Each source separately, so a failure in one -- an absolute
@@ -2355,13 +2365,15 @@ def _read_inputs(config: Config, options: CLIOptions) -> set[Path]:
             # The stderr-merge check reads every file named, shell
             # scripts included, which the workflow resolver passes over.
             found |= _gathered(partial(named_files, repository, options.files))
-        # Pin policy reads the whole repository even with --files.
-        found |= _gathered(partial(scanner.find_workflow_files, repository))
-        for pattern in widest.allow_list.extra_globs:
-            found |= _gathered(partial(_glob_files, repository, pattern))
         # Read for the cooldown unless one was given; included either
         # way, since a wider set only refuses more.
         found |= _gathered(partial(_dependabot_files, repository))
+    # Pin policy reads workflows and supplemental files from the checkout
+    # root even when the ordinary scan has a nested target or uses --files.
+    for repository in discovery_roots:
+        found |= _gathered(partial(scanner.find_workflow_files, repository))
+        for pattern in widest.allow_list.extra_globs:
+            found |= _gathered(partial(_glob_files, repository, pattern))
     return found
 
 

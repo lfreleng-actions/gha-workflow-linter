@@ -1,0 +1,9 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+minimums:
+  ex/.github//allow_list.txt: v1.0.0  # Require a labelled allow-list pin
+couplings:
+  - action: example/setup
+    path: vendor/setup.txt

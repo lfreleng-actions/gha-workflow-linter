@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 The Linux Foundation
 
-"""Find disagreeing action pins and copies in tracked files."""
+"""Collect action pins and check the repository's offline pin policy."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
 from io import StringIO
-from itertools import chain
 from pathlib import Path
 import re
 import stat
@@ -25,8 +24,18 @@ import yaml
 from .action_call_scanner import ActionCallPatterns
 from .allow_list_check import UNKNOWN_ORG_REASON, resolve_workflow_org
 from .allow_list_scanner import AllowListScanner
-from .directives import Directive, find_suppression, parse_trailing_comment
-from .git_ignored import tracked_files
+from .config import PIN_POLICY_PATH, load_pin_policy
+from .directives import Directive, parse_trailing_comment
+from .git_ignored import IgnoreIndex, tracked_files
+from .models import pin_policy_identity
+from .pin_policy_rules import (
+    PinPolicyFinding,
+    coupled_findings,
+    minimum_findings,
+    pin_lines,
+    standalone_comment,
+    suppression,
+)
 from .shell import _yaml
 from .shell._discovery import SCRIPT_SUFFIXES
 from .shell._tree import BASH, has_exact_heredoc_end
@@ -36,6 +45,7 @@ if TYPE_CHECKING:
 
     from tree_sitter import Node
 
+    from .pin_policy_rules import CommentSpans, HeaderLocations
     from .scanner import WorkflowScanner
 
 _COPY_LIMIT = 1024 * 1024
@@ -102,31 +112,14 @@ _TOML_STRING_END = {
 
 
 @dataclass(frozen=True)
-class PinPolicyFinding:
-    """One disagreeing call site or copied SHA."""
-
-    rule: str
-    path: str
-    line: int
-    action: str
-    sha: str
-    comment: str | None
-    suppression: str | None = None
-
-    @property
-    def suppressed(self) -> bool:
-        """Whether a pin-policy directive covers this line."""
-        return self.suppression is not None
-
-
-@dataclass(frozen=True)
 class PinPolicyResult:
-    """Findings and unreadable inputs from one repository."""
+    """Findings and input problems from one repository."""
 
     root: Path
     findings: list[PinPolicyFinding]
     problems: list[str]
     verify: bool
+    invalid_config: bool = False
 
     def has_findings(self) -> bool:
         """Whether at least one unsuppressed finding remains."""
@@ -137,13 +130,6 @@ class _PinSource(NamedTuple):
     sha: str
     action: str
     comment: str | None
-
-
-def _suppression(comment: str | None, above: str | None) -> str | None:
-    found = find_suppression(comment=comment, preceding_line=above)
-    if found is None or Directive.PIN_POLICY_OK not in found.directives:
-        return None
-    return found.reason or ""
 
 
 def _steps(node: yaml.Node | None) -> Iterator[yaml.Node]:
@@ -195,10 +181,7 @@ def _action_pins(path: Path, relative: str) -> Iterator[PinPolicyFinding]:
         )
         if call is None:
             continue
-        owner_repo, slash, subpath = call.repository.partition("/")
-        action = (
-            f"{call.organization.lower()}/{owner_repo.lower()}{slash}{subpath}"
-        )
+        action = pin_policy_identity(f"{call.organization}/{call.repository}")
         column = columns.get(index)
         comment = lines[index][column:] if column is not None else None
         above = lines[index - 1] if index - 1 in columns else None
@@ -209,7 +192,7 @@ def _action_pins(path: Path, relative: str) -> Iterator[PinPolicyFinding]:
             action,
             call.reference.lower(),
             parse_trailing_comment(comment).version,
-            _suppression(comment, above),
+            suppression(comment, above),
         )
 
 
@@ -247,12 +230,12 @@ def _supplemental_paths(
     return supplemental
 
 
-def _allow_list_sources(
+def _allow_list_pins(
     root: Path,
     scanner: WorkflowScanner,
     files: list[Path],
     problems: list[str],
-) -> Iterator[_PinSource]:
+) -> Iterator[PinPolicyFinding]:
     if not files:
         return
     settings = scanner.config.allow_list
@@ -272,10 +255,16 @@ def _allow_list_sources(
             spec = pin.spec
             if ActionCallPatterns.COMMIT_SHA_PATTERN.fullmatch(spec.ref):
                 location = spec.source.subpath or settings.filename
-                yield _PinSource(
-                    spec.ref.lower(),
+                yield PinPolicyFinding(
+                    "PP003",
+                    path.relative_to(root).as_posix(),
+                    pin.line_number,
                     f"{spec.host_org}/{spec.repo}//{location}",
+                    spec.ref.lower(),
                     pin.version_comment,
+                    (pin.suppression_reason or "")
+                    if Directive.PIN_POLICY_OK in pin.directives
+                    else None,
                 )
         for line, ref in sorted(allow_list.unresolved_org_refs):
             if ActionCallPatterns.COMMIT_SHA_PATTERN.fullmatch(ref):
@@ -439,7 +428,7 @@ def _yaml_comments(text: str) -> Iterator[tuple[int, int, str]]:
         yield index + 1, column, lines[index][column + 1 :]
 
 
-def _copy_comments(text: str, suffix: str) -> dict[int, tuple[int, str]]:
+def _copy_comments(text: str, suffix: str) -> CommentSpans | None:
     if suffix in _PYTHON_SUFFIXES:
         spans = _python_comments(text)
     elif suffix in _JS_SUFFIXES:
@@ -453,7 +442,7 @@ def _copy_comments(text: str, suffix: str) -> dict[int, tuple[int, str]]:
     elif suffix in _YAML_SUFFIXES:
         spans = _yaml_comments(text)
     else:
-        return {}
+        return None
     return {number: (column, body) for number, column, body in spans}
 
 
@@ -462,17 +451,13 @@ def _copy_suppression(
     previous: str,
     suffix: str,
     number: int,
-    comments: dict[int, tuple[int, str]],
+    comments: CommentSpans,
 ) -> str | None:
     if suffix in _PARSED_COPY_SUFFIXES:
         comment = comments.get(number)
-        preceding_comment = comments.get(number - 1)
-        return _suppression(
+        return suppression(
             comment[1] if comment else None,
-            f"#{preceding_comment[1]}"
-            if preceding_comment
-            and not previous[: preceding_comment[0]].strip()
-            else None,
+            standalone_comment(previous, comments.get(number - 1)),
         )
     markers = _COMMENT_MARKERS_BY_SUFFIX.get(suffix, _ALL_COMMENT_MARKERS)
     pattern = _RUST_COMMENT if suffix == ".rs" else _COMMENT
@@ -480,31 +465,30 @@ def _copy_suppression(
         (m for m in pattern.finditer(line) if m["marker"] in markers), None
     )
     above = _PRECEDING.match(previous)
-    return _suppression(
+    return suppression(
         line[marker.end() :] if marker else None,
         f"#{above['body']}" if above and above["marker"] in markers else None,
     )
 
 
 def _copies(
-    path: str, text: str, sources: dict[str, _PinSource]
+    path: str,
+    text: str,
+    sources: dict[str, _PinSource],
+    headers: set[tuple[int, int]] | None,
 ) -> Iterator[PinPolicyFinding]:
     suffix = Path(path).suffix.lower()
-    if suffix in _PYTHON_SUFFIXES or suffix == ".toml":
-        lines = text.split("\n")
-    elif suffix in _YAML_SUFFIXES:
-        lines = _yaml.split_lines(text)
-    else:
-        lines = text.splitlines()
-    comments: dict[int, tuple[int, str]] | None = None
+    comments: CommentSpans | None = None
     previous = ""
-    for number, line in enumerate(lines, 1):
+    for number, line in enumerate(pin_lines(text, suffix), 1):
         matched = sources.keys() & {
-            match[0].lower() for match in _SHA.finditer(line)
+            match[0].lower()
+            for match in _SHA.finditer(line)
+            if not headers or (number, match.start()) not in headers
         }
         if matched:
             if comments is None:
-                comments = _copy_comments(text, suffix)
+                comments = _copy_comments(text, suffix) or {}
             suppressed = _copy_suppression(
                 line, previous, suffix, number, comments
             )
@@ -522,10 +506,11 @@ def _copies(
         previous = line
 
 
-def _copy_sources(pins: Iterable[_PinSource]) -> dict[str, _PinSource]:
+def _copy_sources(pins: Iterable[PinPolicyFinding]) -> dict[str, _PinSource]:
     grouped: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for pin in pins:
-        grouped[pin.sha].add((pin.action, pin.comment or ""))
+        if pin.sha is not None:
+            grouped[pin.sha].add((pin.action, pin.comment or ""))
     return {
         sha: _PinSource(
             sha,
@@ -543,6 +528,7 @@ def _check_copies(
     sources: dict[str, _PinSource],
     source_paths: set[Path],
     problems: list[str],
+    headers: HeaderLocations,
 ) -> Iterator[PinPolicyFinding]:
     if not sources:
         return
@@ -562,7 +548,10 @@ def _check_copies(
         ):
             continue
         try:
-            yield from _copies(relative.as_posix(), _copy_text(path), sources)
+            name = relative.as_posix()
+            yield from _copies(
+                name, _copy_text(path), sources, headers.get(name)
+            )
         except (FileNotFoundError, NotADirectoryError):
             # A sparse checkout or a file deleted since the index was staged.
             continue
@@ -570,11 +559,17 @@ def _check_copies(
             problems.append(f"{relative}: {error}")
 
 
+def repository_root(path: Path, *, timeout: int) -> Path:
+    """Resolve the checkout pin policy reads, even for nested lint targets."""
+    root = path.resolve()
+    return IgnoreIndex(timeout).top(root) or root
+
+
 def scan_repository(
     root: Path, scanner: WorkflowScanner, *, verify: bool
 ) -> PinPolicyResult:
     """Compare call sites and search the Git index's files in the working tree."""
-    root = root.resolve()
+    root = repository_root(root, timeout=scanner.config.git.timeout_seconds)
     discovery_start = len(scanner.discovery_problems)
     files = set(scanner.find_workflow_files(root))
     pins: list[PinPolicyFinding] = []
@@ -600,13 +595,27 @@ def scan_repository(
                 pins.extend(found)
             usable.append(path)
     findings = _agreement(pins)
-    sources = _copy_sources(
-        chain(
-            (_PinSource(pin.sha, pin.action, pin.comment) for pin in pins),
-            _allow_list_sources(root, scanner, usable, problems),
-        )
-    )
+    pins.extend(_allow_list_pins(root, scanner, usable, problems))
+    sources = _copy_sources(pins)
+    invalid_config = False
+    try:
+        configured = load_pin_policy(root)
+    except (OSError, ValueError, yaml.YAMLError, RuntimeError) as error:
+        problems.append(f"{PIN_POLICY_PATH}: {error}")
+        configured = None
+        invalid_config = True
+    headers: HeaderLocations = {}
+    configured_findings: list[PinPolicyFinding] = []
+    if configured is not None:
+        policy, text, node = configured
+        configured_findings.extend(minimum_findings(pins, policy.minimums))
+        if policy.couplings:
+            couplings, headers = coupled_findings(
+                root, policy, text, node, pins, parse_comments=_copy_comments
+            )
+            configured_findings.extend(couplings)
     findings.extend(
-        _check_copies(root, scanner, sources, source_paths, problems)
+        _check_copies(root, scanner, sources, source_paths, problems, headers)
     )
-    return PinPolicyResult(root, findings, problems, verify)
+    findings.extend(configured_findings)
+    return PinPolicyResult(root, findings, problems, verify, invalid_config)

@@ -31,7 +31,7 @@ Code  Name                      Meaning
 8     STDERR_MERGE_FOUND        ``--verify-stderr-merge`` and stderr-merge
                                 findings at or above the floor remain.
 9     PIN_POLICY_FOUND          ``--verify-pin-policy`` and an unsuppressed
-                                pin policy finding remains.
+                                finding or invalid pin policy file.
 ===== ========================= ================================================
 
 Precedence is ``6 > 4 > 3 > 5 > 7 > 8 > 9 > 1 > 0``. An infrastructure failure
@@ -174,7 +174,7 @@ _DESCRIPTIONS: Final[dict[int, str]] = {
     RATE_LIMITED: "Rate-limited; requested work did not run",
     PYTHON_PATH_FOUND: "Python run takes in workspace files",
     STDERR_MERGE_FOUND: "Stderr merged into output used as data",
-    PIN_POLICY_FOUND: "Action pins disagree or a pin was copied",
+    PIN_POLICY_FOUND: "Pin policy findings or invalid configuration",
 }
 
 

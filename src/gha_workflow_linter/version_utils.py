@@ -11,6 +11,9 @@ independently of the ``AutoFixer`` orchestration and its network clients.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import re
+
+_PIN_VERSION = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+")
 
 
 def _parse_version(tag: str) -> tuple[int, int, int]:
@@ -40,6 +43,13 @@ def _parse_version(tag: str) -> tuple[int, int, int]:
         ) from e
 
     return (major, minor, patch)
+
+
+def parse_pin_version(tag: str) -> tuple[int, int, int]:
+    """Parse the full, numeric release version required by pin policy."""
+    if not _PIN_VERSION.fullmatch(tag):
+        raise ValueError(f"{tag!r} must be vX.Y.Z or X.Y.Z")
+    return _parse_version(tag)
 
 
 def _is_downgrade(current_tag: str, target_tag: str) -> bool:
