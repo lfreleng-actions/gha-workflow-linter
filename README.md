@@ -197,7 +197,7 @@ should do:
 | `--allow-list`   | `off｜report｜update`      | `report` | `harden-runner` allow-list pins          |
 | `--stderr-merge` | `off｜report`              | `report` | Stderr merged into output used as data   |
 | `--python-path`  | `off｜report`              | `report` | Python runs that take in workspace files |
-| `--pin-policy`   | `off｜report`              | `report` | Agreement and copies of dependency pins  |
+| `--pin-policy`   | `off｜report`              | `report` | Checks pins against repository policy    |
 
 <!-- markdownlint-enable MD013 MD060 -->
 
@@ -368,7 +368,7 @@ Example output (default behavior, test actions skipped):
 | `6`  | Rate-limited API, and the run asked it to verify or update            |
 | `7`  | `--verify-python-path` and a python-path finding that gates remains   |
 | `8`  | `--verify-stderr-merge` and a stderr merge used as data remains       |
-| `9`  | `--verify-pin-policy` and a pin policy finding remains                |
+| `9`  | `--verify-pin-policy` and a finding or invalid policy file            |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1539,14 +1539,16 @@ The copy guard reads Git-tracked UTF-8 text in the working tree, up to
 `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, and `go.sum`.
 Configured exclusions (`--exclude`) match absolute or repository-relative paths.
 Without a Git checkout, it checks agreement but has no tracked files to
-search. The policy scans the repository even when `--files` limits the
-other checks. A multi-repository sweep checks each checkout separately.
+search. In a Git checkout, pin policy scans the whole repository even
+when lint targets a subdirectory or `--files` limits the other checks.
+Finding paths are relative to the checkout root. A multi-repository sweep
+checks each checkout separately.
 
 ```bash
 # Report without failing the run (the default)
 gha-workflow-linter lint --pin-policy report
 
-# Fail with exit code 9 if an unsuppressed finding remains
+# Fail with exit code 9 on an unsuppressed finding or invalid policy file
 gha-workflow-linter lint --verify-pin-policy
 
 # Skip this check
@@ -1560,6 +1562,60 @@ also fails. If an allow-list pin uses the `@<sha>` shorthand and neither
 the environment nor Git remotes identify its organisation, the scan
 reports the source line as a problem. Pass `--allow-list-org`
 to check those pins and their copies.
+
+#### Version floors and coupled files
+
+Put repository-specific rules in `.github/pin-policy.yaml`:
+
+```yaml
+minimums:
+  lfreleng-actions/grype-scan-action: v0.6.2  # Check config without a scan
+couplings:
+  - action: lfreleng-actions/maven-build-action
+    path: .github/scripts/vendor/expand-workspace-vars.sh
+```
+
+Each checkout supplies its own file, including with `--multi-repo`. If
+the file is absent, PP001 and PP002 still apply. An invalid policy is a
+scan problem and causes `--verify-pin-policy` to exit with code 9.
+
+**PP003** compares the version comment on each SHA-pinned call to its
+configured floor. Use the `action` from a
+pin-policy finding as the key: `owner/repo` or `owner/repo/subpath` for
+`uses:` pins; `owner/repo//path` for allow-list pins. For an allow-list
+coordinate without an explicit path, use the configured allow-list
+filename (by default `allow_list.txt`) after `//`. Keep `uses:` subpaths
+in the key so they can have separate minimums. Owner and repository
+names are case-insensitive in policy keys and headers; paths keep their
+case.
+
+With the example floor, a grype-scan-action pin marked `# v0.6.2` or
+`# 0.10.0` passes; `# v0.6.1` or a missing version comment fails.
+Both minimums and comments use `vX.Y.Z` or `X.Y.Z`, compared
+numerically. To migrate a repository-specific version floor test,
+copy its floor into `minimums`, add a comment explaining the floor,
+and run `gha-workflow-linter lint --verify-pin-policy` before removing
+the old test. Pin policy does not confirm that a SHA and version agree:
+the online `--action-calls` and `--allow-list` checks do that.
+
+**PP004 Coupled files** checks the provenance line in each listed file.
+Put it near the top of the vendored file using the language's comment
+marker. For example, if the caller pins maven-build-action to the
+following commit, the script can carry this header:
+
+```sh
+# vendored from lfreleng-actions/maven-build-action@0123456789abcdef0123456789abcdef01234567
+```
+
+When the pin changes, re-copy the script from that commit and update
+the header. PP004 reports a missing file, a missing or stale header,
+or a dependency with no SHA-pinned calls. If the calls disagree, PP004
+reports each distinct pin. PP002 ignores the recorded SHA in the
+declared provenance header, not copies elsewhere in the file.
+For Python, Bash, JavaScript, TypeScript, Go, TOML and YAML, the header
+must be a standalone line comment, not part of a string or heredoc.
+To suppress a PP004 finding, put `pin-policy-ok` on its header or
+coupling declaration. For PP003, put the directive at the pin.
 
 #### Deliberate copies
 
@@ -2398,7 +2454,7 @@ file given with `config-file` still decides it.
 | `python-path`         | Python-path check mode: `off` or `report`                     | No       |         |
 | `verify-python-path`  | Fail on PPA001 to PPA008, or PPA011 to PPA014 in an action    | No       | `false` |
 | `pin-policy`          | Pin policy check mode: `off` or `report`                      | No       |         |
-| `verify-pin-policy`   | Fail when an unsuppressed pin policy finding remains          | No       | `false` |
+| `verify-pin-policy`   | Fail on unsuppressed findings or an invalid pin policy file   | No       | `false` |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -2462,7 +2518,7 @@ Options:
   --python-path MODE         off|report (default: report)
   --verify-python-path       Fail when a Python run takes in workspace files
   --pin-policy MODE          off|report (default: report)
-  --verify-pin-policy        Fail on conflicting or copied pins
+  --verify-pin-policy        Fail on unsuppressed findings or invalid policy
   --show-suppressed          List findings silenced by a directive
   --allow-prerelease         Allow prerelease versions for latest
   --no-allow-prerelease      Disallow prerelease versions

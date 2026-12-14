@@ -8,13 +8,87 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import stat
 import textwrap
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 import yaml
 
-from .models import Config
+from .models import Config, PinPolicyConfig
+
+PIN_POLICY_PATH = Path(".github/pin-policy.yaml")
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Safe loader that rejects a mapping key given twice.
+
+    PyYAML keeps the last of two identical keys, so a repeated minimum
+    would silently replace the floor written before it.
+    """
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._flattened: dict[yaml.MappingNode, bool] = {}
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        """Check each source mapping before PyYAML expands its merges."""
+        if node in self._flattened:
+            if not self._flattened[node]:
+                raise yaml.constructor.ConstructorError(
+                    None, None, "recursive YAML merge", node.start_mark
+                )
+            return
+        self._flattened[node] = False
+        self._check_unique_keys(node)
+        super().flatten_mapping(node)
+        self._flattened[node] = True
+
+    def _check_unique_keys(self, node: yaml.MappingNode) -> None:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                key = (key_node.tag,)
+            elif key_node.tag == "tag:yaml.org,2002:value":
+                key = key_node.value
+            else:
+                key = self.construct_object(key_node, deep=True)
+            try:
+                duplicate = key in seen
+                seen.add(key)
+            except TypeError:
+                continue
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+
+
+def load_pin_policy(
+    root: Path,
+) -> tuple[PinPolicyConfig, str, yaml.MappingNode] | None:
+    """Read the policy, keeping its text and flattened nodes for directives."""
+    path = root / PIN_POLICY_PATH
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode) or path.resolve() != path:
+        raise ValueError("policy must be a regular file inside the repository")
+    text = path.read_text(encoding="utf-8")
+    loader = _UniqueKeyLoader(text)
+    try:
+        node = loader.get_single_node()
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError("policy must be a YAML mapping")
+        data = loader.construct_document(node)
+    finally:
+        loader.dispose()
+    return PinPolicyConfig.model_validate(data), text, node
+
 
 #: Header prepended to generated configuration files. Everything below
 #: the header comes from the configuration model, so the template cannot

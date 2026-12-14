@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import time
+from typing import Annotated
 
 from pydantic import (
     AliasChoices,
@@ -20,6 +21,74 @@ from pydantic import (
 
 from .check_modes import PIN_POLICY, CheckMode
 from .system_utils import get_default_workers
+from .version_utils import parse_pin_version
+
+PinPolicyKey = Annotated[
+    str, Field(pattern=r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:/{1,2}[^@\s]+)?$")
+]
+
+
+def pin_policy_identity(action: str) -> str:
+    """Fold the GitHub owner/repo without folding any in-repo path."""
+    owner, slash, remainder = action.partition("/")
+    repo, separator, path = remainder.partition("/")
+    return f"{owner.lower()}{slash}{repo.lower()}{separator}{path}"
+
+
+class PinPolicyCoupling(BaseModel):
+    """A repository file vendored from a pinned dependency."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: PinPolicyKey
+    path: str
+
+    @field_validator("action")
+    @classmethod
+    def normalize_action(cls, value: str) -> str:
+        """Use the same identity as the collected pins."""
+        return pin_policy_identity(value)
+
+    @field_validator("path")
+    @classmethod
+    def relative_path(cls, value: str) -> str:
+        """Use a normalized, repository-relative path on all platforms."""
+        path = PurePosixPath(value)
+        if (
+            not path.parts
+            or path.is_absolute()
+            or ".." in path.parts
+            or PureWindowsPath(value).drive
+            or "\\" in value
+            or "\0" in value
+        ):
+            raise ValueError("path must be a repository-relative file path")
+        return path.as_posix()
+
+
+class PinPolicyConfig(BaseModel):
+    """Repository-local minimum versions and vendored files."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    minimums: dict[PinPolicyKey, str] = Field(default_factory=dict)
+    couplings: list[PinPolicyCoupling] = Field(default_factory=list)
+
+    @field_validator("minimums")
+    @classmethod
+    def validate_minimums(cls, values: dict[str, str]) -> dict[str, str]:
+        """Reject invalid or ambiguous floors and normalize their keys."""
+        minimums: dict[str, str] = {}
+        for action, minimum in values.items():
+            try:
+                parse_pin_version(minimum)
+            except ValueError as error:
+                raise ValueError(f"{action}: {error}") from error
+            key = pin_policy_identity(action)
+            if key in minimums:
+                raise ValueError(f"{action}: duplicate minimum for {key}")
+            minimums[key] = minimum
+        return minimums
 
 
 class LogLevel(str, Enum):

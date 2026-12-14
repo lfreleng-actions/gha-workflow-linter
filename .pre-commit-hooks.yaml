@@ -65,7 +65,7 @@
 - id: gha-pin-policy
   name: GitHub Actions pin policy
   description: >-
-    Check action pin agreement and detect copies in tracked text.
+    Check pin agreement, copies, configured minimums and coupled files.
     Runs offline and scans the whole repository.
   entry: gha-workflow-linter
   language: python

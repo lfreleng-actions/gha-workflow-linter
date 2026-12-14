@@ -168,12 +168,13 @@ inputs:
     default: "false"
   pin-policy:
     description: >
-      Check action pin agreement and copies in tracked text.
+      Check pin agreement, copies, configured minimums and coupled files.
       Choose off or report; the default is report.
     required: false
   verify-pin-policy:
     description: >
-      Fail with exit status 9 if an unsuppressed pin policy finding remains.
+      Fail with exit status 9 on unsuppressed findings or an invalid policy
+      file.
     required: false
     default: "false"
 
