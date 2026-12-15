@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 import yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
 # The parts of a word the reader produces. ``Lit`` is literal text and
 # ``Expr`` a ``${{ }}`` expression; ``Word`` is a sequence of them.
@@ -105,6 +105,8 @@ MARKER = re.compile(
 )
 # A comment after a value: YAML needs blank space before its ``#``.
 TRAILING_COMMENT = re.compile(r"[ \t]+(#.*)$")
+# A scalar's start mark can be on an anchor or tag before its content.
+_SCALAR_PROPERTIES = re.compile(r"[ \t]*(?:[&!]\S*(?:[ \t]+|$))*")
 # The line breaks PyYAML counts, so line numbers agree with its marks.
 LINE_BREAK = re.compile("\r\n|[\r\n\x85\u2028\u2029]")
 # Node visits allowed per file. Aliases let a small file name the same
@@ -241,8 +243,88 @@ def split_lines(text: str) -> list[str]:
     return LINE_BREAK.split(text)
 
 
+def scalar_ref_position(
+    lines: Sequence[str], node: yaml.ScalarNode, coordinate: str
+) -> tuple[int, int] | None:
+    """Find a pin's literal ref, not a copy in a YAML or scalar comment."""
+    start, end = node.start_mark, node.end_mark
+    offset = coordinate.rindex("@") + 1
+    block = node.style in ("|", ">")
+    if node.style == '"':
+        return _quoted_ref_position(lines, node, coordinate, offset)
+    started = False
+    for index in range(start.line + block, min(end.line + 1, len(lines))):
+        line = lines[index]
+        first = start.column if index == start.line else 0
+        last = end.column if index == end.line else len(line)
+        if block:
+            # The pin starts the content, never a block header or its comment.
+            content = line[first:last].lstrip()
+            if content.startswith(coordinate):
+                return index + 1, last - len(content) + offset
+            continue
+        if not started:
+            if properties := _SCALAR_PROPERTIES.match(line, first, last):
+                first = properties.end()
+            if first == last or line[first] == "#":
+                continue
+            started = True
+        column = line.find(coordinate, first, last)
+        if column >= 0:
+            return index + 1, column + offset
+    return None
+
+
+def _quoted_ref_position(
+    lines: Sequence[str], node: yaml.ScalarNode, coordinate: str, offset: int
+) -> tuple[int, int] | None:
+    start, end = node.start_mark, node.end_mark
+    literal = coordinate[offset:]
+    fragments: list[str] = []
+    for index in range(start.line, min(end.line + 1, len(lines))):
+        first = start.column if index == start.line else 0
+        last = end.column if index == end.line else len(lines[index])
+        text = lines[index][first:last]
+        if not fragments:
+            quote = text.find('"')
+            comment = TRAILING_COMMENT.search(text)
+            if (
+                quote < 0
+                or text.startswith("#")
+                or (comment is not None and comment.start() < quote)
+            ):
+                continue
+            first += quote
+            text = text[quote:]
+        column = -1
+        while (column := text.find(literal, column + 1)) >= 0:
+            # Check the prefix through the ref. A literal in an in-scalar
+            # comment is not the pin, even if the actual ref uses escapes.
+            prefix = "\n".join([*fragments, text[: column + len(literal)]])
+            if prefix[1:].strip() == coordinate:
+                return index + 1, first + column
+            try:
+                decoded = yaml.safe_load(prefix + '"')
+            except yaml.YAMLError:
+                # The candidate can end partway through a YAML escape.
+                continue
+            if isinstance(decoded, str):
+                decoded = decoded.strip()
+                if decoded == coordinate:
+                    return index + 1, first + column
+                if not coordinate.startswith(decoded):
+                    return None
+        fragments.append(text)
+    return None
+
+
 # The columns a scalar covers, open-ended when the end is None.
 Span = tuple[int, int | None]
+
+
+def line_ends_in_scalar(spans: Iterable[Span]) -> bool:
+    """Whether a scalar continues past this physical line."""
+    return any(end is None for _, end in spans)
 
 
 def scalar_spans(roots: Iterable[yaml.Node]) -> dict[int, list[Span]]:

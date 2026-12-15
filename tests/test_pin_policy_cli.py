@@ -54,8 +54,13 @@ def _write(root: Path, name: str, text: str) -> None:
 
 
 @pytest.fixture
-def checkout(tmp_path: Path) -> Path:
-    root = shutil.copytree(FIXTURE, tmp_path / "checkout")
+def checkout(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    include_examples = getattr(request, "param", False)
+    root = shutil.copytree(
+        FIXTURE,
+        tmp_path / "checkout",
+        ignore=None if include_examples else shutil.ignore_patterns("examples"),
+    )
     (root / ".github").mkdir()
     (root / "workflows").rename(root / ".github/workflows")
     (root / COMPOSITE).parent.mkdir(parents=True)
@@ -1082,26 +1087,14 @@ def test_shorthand_pins_require_an_organisation_for_policy_verification(
         assert "--allow-list-org" in problems[0]
 
 
-@pytest.mark.parametrize(
-    ("mode", "reason"),
-    [
-        (
-            "fix",
-            "rewriting mirrored copies is not implemented yet (#508 phase 3)",
-        ),
-        ("update", "does not advance pins"),
-    ],
-)
-def test_unsupported_modes_give_a_reason(
-    checkout: Path, mode: str, reason: str
-) -> None:
-    result = _lint(checkout, "--pin-policy", mode)
+def test_update_mode_gives_a_reason(checkout: Path) -> None:
+    result = _lint(checkout, "--pin-policy", "update")
     output = strip_ansi(result.output)
 
     assert result.exit_code == 1
-    assert f"--pin-policy does not support mode '{mode}'" in output
-    assert reason in " ".join(output.split())
-    assert "Supported modes: off, report" in output
+    assert "--pin-policy does not support mode 'update'" in output
+    assert "does not advance pins" in " ".join(output.split())
+    assert "Supported modes: off, report, fix" in output
 
 
 def test_off_does_not_scan_or_enforce(checkout: Path) -> None:
