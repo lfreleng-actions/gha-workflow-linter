@@ -38,7 +38,6 @@ STEPS = "jobs:\n  caller:\n    steps:\n"
 pytestmark = pytest.mark.parametrize("checkout", [True], indirect=True)
 
 
-@pytest.mark.xfail(strict=True)
 def test_report_expected_pin_for_each_lagging_reference(checkout: Path) -> None:
     _write(checkout, POLICY, MIRRORS)
     _write(checkout, COPY, "")
@@ -81,7 +80,6 @@ def test_report_expected_pin_for_each_lagging_reference(checkout: Path) -> None:
     ]
 
 
-@pytest.mark.xfail(strict=True)
 @pytest.mark.parametrize(
     "source",
     [
@@ -111,7 +109,6 @@ def test_fix_uses_source_value_comment(checkout: Path, source: str) -> None:
     assert (checkout / EXAMPLE).read_text() == matching
 
 
-@pytest.mark.xfail(strict=True)
 @pytest.mark.parametrize("quote", ["'", '"'])
 def test_quoted_mirror_uses_closing_line_comment(
     checkout: Path, quote: str
@@ -139,7 +136,6 @@ def test_quoted_mirror_uses_closing_line_comment(
     assert (checkout / EXAMPLE).read_text() == matching
 
 
-@pytest.mark.xfail(strict=True)
 def test_fix_honors_inline_uses_key_directive(checkout: Path) -> None:
     _write(checkout, POLICY, MIRRORS)
     _write(checkout, COPY, "")
@@ -169,7 +165,6 @@ def _encoded(lines: list[str]) -> bytes:
     return "\r\n".join(lines).encode()
 
 
-@pytest.mark.xfail(strict=True)
 def test_fix_preserves_every_other_byte(checkout: Path) -> None:
     _write(checkout, POLICY, MIRRORS)
     _write(checkout, COPY, "")
@@ -195,7 +190,7 @@ def test_fix_preserves_every_other_byte(checkout: Path) -> None:
                 f'      - uses: "example/setup@{FIRST}" # v0.9.0'
                 "  allow-list-pin-ok  -- preserve  spacing",
                 "        with:",
-                f'          config: "ex//allow_list.txt@{NEXT}  # v1.0.0"'
+                f'          config: "ex//allow_\\u006cist.txt@{NEXT}  # v1.0.0"'
                 "  # outside comment",
                 f"      - uses: example/setup@{FIRST}",
                 *untouched,
@@ -213,7 +208,7 @@ def test_fix_preserves_every_other_byte(checkout: Path) -> None:
             f'      - uses: "example/setup@{FIRST}" # v1.0.0'
             "  allow-list-pin-ok  -- preserve  spacing",
             "        with:",
-            f'          config: "ex//allow_list.txt@{ALLOW}  # v2.0.0"'
+            f'          config: "ex//allow_\\u006cist.txt@{ALLOW}  # v2.0.0"'
             "  # outside comment",
             f"      - uses: example/setup@{FIRST}  # v1.0.0",
             *untouched,
@@ -227,7 +222,6 @@ def test_fix_preserves_every_other_byte(checkout: Path) -> None:
     assert mirror.read_bytes() == expected
 
 
-@pytest.mark.xfail(strict=True)
 def test_fix_leaves_other_rules_and_unmirrored_paths_alone(
     checkout: Path,
 ) -> None:
@@ -265,30 +259,223 @@ def test_fix_leaves_other_rules_and_unmirrored_paths_alone(
     assert [(checkout / p).read_bytes() for p in paths] == before
 
 
-@pytest.mark.xfail(strict=True)
+@pytest.mark.parametrize(
+    ("body", "sha", "copy_line"),
+    [
+        ("      - uses: example/setup@{sha} # v1.0.0\n", FIRST, None),
+        (
+            "      - uses: >- # v1.0.0\n          example/setup@{sha}\n",
+            FIRST,
+            None,
+        ),
+        (
+            "      - with:\n          config: >-\n"
+            "            ex//allow_list.txt@{sha}\n",
+            ALLOW,
+            None,
+        ),
+        (
+            '      - with:\n          config: "ex//allow_\\u006cist.txt@{sha}"\n',
+            ALLOW,
+            None,
+        ),
+        (
+            '      - with:\n          config: "ex//allow_list.txt@\\x39{tail}'
+            ' # pin-policy-ok -- copy @{sha}"\n',
+            ALLOW,
+            5,
+        ),
+        (
+            "      - uses: >- # v1.0.0 example/setup@{sha}\n"
+            "          example/setup@{sha}\n",
+            FIRST,
+            4,
+        ),
+        (
+            "      - with:\n          config: |-"
+            " # allow-list-pin-ok -- copy ex//allow_list.txt@{sha}\n"
+            "            ex//allow_list.txt@{sha}\n",
+            ALLOW,
+            5,
+        ),
+    ],
+)
 def test_only_the_mirrored_sha_is_exempt_from_copy_checks(
-    checkout: Path,
+    checkout: Path, body: str, sha: str, copy_line: int | None
 ) -> None:
     _write(checkout, POLICY, "mirrors: [callers/*.yml]\n")
     _write(checkout, COPY, "")
     path = "callers/example.yml"
-    _write(
-        checkout,
-        path,
-        STEPS
-        + f"      - uses: example/setup@{FIRST} # v1.0.0\n"
-        + f"      - run: echo {FIRST}\n",
-    )
+    content = STEPS + body.format(sha=sha, tail=sha[1:])
+    expected = [("PP002", path, copy_line)] if copy_line is not None else []
+    _write(checkout, path, content + f"      - run: echo {sha}\n")
     _git(checkout, "add", path)
 
     result = _lint(checkout, "--format", "json")
-
+    assert result.exit_code == 0, result.output
     assert [(f["rule"], f["path"], f["line"]) for f in _findings(result)] == [
-        ("PP002", path, 5)
+        *expected,
+        ("PP002", path, len(content.splitlines()) + 1),
     ]
 
 
-@pytest.mark.xfail(strict=True)
+def test_fix_honors_suppression_above_uses_key(checkout: Path) -> None:
+    _write(checkout, POLICY, MIRRORS)
+    _write(checkout, COPY, "")
+    suppressed = (
+        "      # gha-workflow-linter: pin-policy-ok\n"
+        f"      - uses:\n          example/setup@{NEXT} # v0.9.0\n"
+        "      - uses:\n"
+        "          # gha-workflow-linter: pin-policy-ok\n"
+        f"          example/setup@{NEXT} # v0.9.0\n"
+    )
+    repair = f"      - uses:\n          example/setup@{NEXT} # v0.9.0\n"
+    _write(checkout, EXAMPLE, STEPS + suppressed + repair)
+
+    result = _lint(
+        checkout,
+        "--pin-policy",
+        "fix",
+        "--format",
+        "json",
+        "--verify-pin-policy",
+    )
+
+    assert result.exit_code == exit_codes.DEFECTS_FOUND, result.output
+    assert [(f["rule"], f["suppressed"]) for f in _findings(result)] == [
+        ("PP005", True),
+        ("PP005", True),
+    ]
+    expected = repair.replace(NEXT, FIRST).replace("v0.9.0", "v1.0.0")
+    assert (checkout / EXAMPLE).read_text() == STEPS + suppressed + expected
+
+
+@pytest.mark.parametrize("version", ["v1.0.0", "v0.9.0"])
+def test_fix_reports_aliases_using_the_updated_anchor(
+    checkout: Path, version: str
+) -> None:
+    _write(checkout, POLICY, MIRRORS)
+    _write(checkout, COPY, "")
+    anchor = f"      - uses: &setup example/setup@{NEXT} # v0.9.0\n"
+    alias = f"      - uses: *setup # {version}\n"
+    _write(checkout, EXAMPLE, STEPS + anchor + alias)
+
+    result = _lint(
+        checkout,
+        "--pin-policy",
+        "fix",
+        "--format",
+        "json",
+        "--verify-pin-policy",
+    )
+
+    expected = anchor.replace(NEXT, FIRST).replace("v0.9.0", "v1.0.0")
+    assert (checkout / EXAMPLE).read_text() == STEPS + expected + alias
+    if version == "v1.0.0":
+        assert result.exit_code == exit_codes.DEFECTS_FOUND, result.output
+        assert _findings(result) == []
+    else:
+        assert result.exit_code == exit_codes.PIN_POLICY_FOUND, result.output
+        [finding] = _findings(result)
+        assert (finding["rule"], finding["line"], finding["sha"]) == (
+            "PP005",
+            5,
+            FIRST,
+        )
+
+
+def test_fix_preserves_bom_on_first_line_allow_list_pin(checkout: Path) -> None:
+    _write(checkout, POLICY, MIRRORS)
+    _write(checkout, COPY, "")
+    _write(
+        checkout,
+        BUILD,
+        STEPS
+        + f'      - with: {{config: "ex//allow_list.txt@{ALLOW}"}} # v2.0.0\n',
+    )
+    original = (
+        f'{{jobs: {{caller: {{steps: [{{with: {{config: "ex//allow_list.txt@{NEXT}"'
+        "}}]}}}"
+    )
+    mirror = checkout / EXAMPLE
+    mirror.write_bytes(original.encode("utf-8-sig"))
+
+    result = _lint(checkout, "--pin-policy", "fix", "--format", "json")
+
+    assert result.exit_code == 1, result.output
+    expected = original.replace(NEXT, ALLOW) + "  # v2.0.0"
+    assert mirror.read_bytes() == expected.encode("utf-8-sig")
+    second = _lint(checkout, "--pin-policy", "fix", "--verify-pin-policy")
+    assert second.exit_code == 0, second.output
+
+
+def test_allow_list_mirror_folds_only_owner_and_repo_case(
+    checkout: Path,
+) -> None:
+    _write(checkout, POLICY, MIRRORS)
+    _write(checkout, COPY, "")
+    _write(
+        checkout,
+        BUILD,
+        STEPS
+        + f"      - with: {{config: Ex/.GitHub//Dir/allow_list.txt@{ALLOW}}}"
+        " # v2.0.0\n",
+    )
+    first = (
+        f"      - with: {{config: ex/.github//Dir/allow_list.txt@{NEXT}}}"
+        " # v1.0.0\n"
+    )
+    unrelated = (
+        f"      - with: {{config: ex/.github//dir/allow_list.txt@{NEXT}}}"
+        " # v1.0.0\n"
+    )
+    _write(checkout, EXAMPLE, STEPS + first + unrelated)
+
+    report = _lint(checkout, "--format", "json", "--verify-pin-policy")
+    assert report.exit_code == 9, report.output
+    [finding] = _findings(report)
+    assert (finding["rule"], finding["expected_sha"]) == ("PP005", ALLOW)
+
+    result = _lint(checkout, "--pin-policy", "fix")
+    assert result.exit_code == 1, result.output
+    expected = first.replace(NEXT, ALLOW).replace("v1.0.0", "v2.0.0")
+    assert (checkout / EXAMPLE).read_text() == STEPS + expected + unrelated
+
+
+@pytest.mark.parametrize("version", ["v1.0.0", "v2.0.0"])
+def test_fix_respects_matching_pin_sharing_a_yaml_comment(
+    checkout: Path, version: str
+) -> None:
+    _write(checkout, POLICY, MIRRORS)
+    _write(checkout, COPY, "")
+    _write(
+        checkout,
+        BUILD,
+        STEPS
+        + f"      - uses: example/setup@{FIRST} # v1.0.0\n"
+        + f"      - uses: other/setup@{ALLOW} # {version}\n",
+    )
+    original = (
+        "jobs:\n  caller:\n"
+        f"    steps: [{{uses: example/setup@{FIRST}}}, "
+        f"{{uses: other/setup@{NEXT}}}] # v1.0.0\n"
+    )
+    _write(checkout, EXAMPLE, original)
+
+    result = _lint(checkout, "--pin-policy", "fix", "--format", "json")
+
+    if version == "v1.0.0":
+        assert result.exit_code == 1, result.output
+        assert _findings(result) == []
+        assert (checkout / EXAMPLE).read_text() == original.replace(NEXT, ALLOW)
+    else:
+        assert result.exit_code == 0, result.output
+        [finding] = _findings(result)
+        assert finding["rule"] == "PP005"
+        assert "shared YAML comment" in finding["message"]
+        assert (checkout / EXAMPLE).read_text() == original
+
+
 def test_fix_hook_repairs_and_verify_hook_enforces(checkout: Path) -> None:
     _write(checkout, POLICY, MIRRORS)
     _write(checkout, COPY, "")
@@ -299,7 +486,6 @@ def test_fix_hook_repairs_and_verify_hook_enforces(checkout: Path) -> None:
     assert _run_hook("gha-pin-policy-fix", checkout) == exit_codes.SUCCESS
 
 
-@pytest.mark.xfail(strict=True)
 def test_fix_honors_outer_allow_list_pin_policy_directive(
     checkout: Path,
 ) -> None:
@@ -328,7 +514,6 @@ def test_fix_honors_outer_allow_list_pin_policy_directive(
     assert (checkout / EXAMPLE).read_bytes() == deliberate.encode()
 
 
-@pytest.mark.xfail(strict=True)
 @pytest.mark.parametrize(
     ("source", "mirror", "version"),
     [
@@ -370,7 +555,6 @@ def test_allow_list_mirrors_use_closing_line_version(
     assert (checkout / EXAMPLE).read_bytes() == original.encode()
 
 
-@pytest.mark.xfail(strict=True)
 def test_duplicate_fix_line_does_not_apply_partial_plan(
     checkout: Path,
 ) -> None:
@@ -382,7 +566,7 @@ def test_duplicate_fix_line_does_not_apply_partial_plan(
         duplicate,
         STEPS
         + f"      - {{uses: example/setup@{NEXT}, with: "
-        + f"{{config: 'ex//allow_list.txt@{NEXT}'}}}}\n",
+        + f"{{config: 'ex//allow_list.txt@{NEXT} # v0.9.0'}}}}\n",
     )
     saved = [(checkout / p).read_bytes() for p in (EXAMPLE, duplicate)]
 
@@ -394,7 +578,6 @@ def test_duplicate_fix_line_does_not_apply_partial_plan(
     assert [(checkout / p).read_bytes() for p in (EXAMPLE, duplicate)] == saved
 
 
-@pytest.mark.xfail(strict=True)
 @pytest.mark.parametrize("pattern", ["../outside/*.yaml", "/root/**", ""])
 def test_invalid_mirror_pattern_is_a_policy_problem(
     checkout: Path, pattern: str
@@ -409,7 +592,6 @@ def test_invalid_mirror_pattern_is_a_policy_problem(
     assert "repository-relative" in problem
 
 
-@pytest.mark.xfail(strict=True)
 @pytest.mark.parametrize("multiline_is_source", [False, True])
 def test_allow_list_version_follows_flow_mapping_sibling(
     checkout: Path, multiline_is_source: bool
@@ -434,7 +616,6 @@ def test_allow_list_version_follows_flow_mapping_sibling(
     assert _findings(result) == []
 
 
-@pytest.mark.xfail(strict=True)
 def test_fix_does_not_append_inside_a_following_scalar(checkout: Path) -> None:
     _write(checkout, POLICY, MIRRORS)
     _write(checkout, COPY, "")
@@ -473,7 +654,6 @@ def test_fix_does_not_append_inside_a_following_scalar(checkout: Path) -> None:
         assert (checkout / EXAMPLE).read_bytes() == mirror.encode()
 
 
-@pytest.mark.xfail(strict=True)
 def test_copy_check_exempts_sha_after_quoted_line_continuation(
     checkout: Path,
 ) -> None:
@@ -498,7 +678,6 @@ def test_copy_check_exempts_sha_after_quoted_line_continuation(
     ]
 
 
-@pytest.mark.xfail(strict=True)
 def test_allow_list_block_header_versions_are_only_used_for_mirrors(
     checkout: Path,
 ) -> None:
@@ -531,7 +710,6 @@ def test_allow_list_block_header_versions_are_only_used_for_mirrors(
     assert (checkout / literal).read_bytes() == lagging.encode()
 
 
-@pytest.mark.xfail(strict=True)
 def test_fix_preserves_comment_shared_with_multiline_allow_list_pin(
     checkout: Path,
 ) -> None:
@@ -567,7 +745,6 @@ def test_fix_preserves_comment_shared_with_multiline_allow_list_pin(
     assert (checkout / EXAMPLE).read_bytes() == original.encode()
 
 
-@pytest.mark.xfail(strict=True, reason="PP005 is not implemented yet")
 @pytest.mark.parametrize(
     "flow_step",
     [
@@ -604,7 +781,6 @@ def test_allow_list_mirror_ignores_sibling_directive_text(
     assert second.exit_code == exit_codes.SUCCESS, second.output
 
 
-@pytest.mark.xfail(strict=True, reason="PP005 is not implemented yet")
 def test_fix_does_not_expose_outer_allow_list_version(checkout: Path) -> None:
     _write(checkout, POLICY, MIRRORS)
     _write(checkout, COPY, "")
@@ -628,10 +804,9 @@ def test_fix_does_not_expose_outer_allow_list_version(checkout: Path) -> None:
     assert (checkout / EXAMPLE).read_bytes() == original.encode()
     [finding] = _findings(result)
     assert finding["rule"] == "PP005"
-    assert "would expose another comment" in finding["message"]
+    assert "would expose an outer version" in finding["message"]
 
 
-@pytest.mark.xfail(strict=True, reason="PP005 is not implemented yet")
 @pytest.mark.parametrize(
     ("separator", "fixable"),
     [(r" \u0023", False), (r"\t#", True)],
@@ -679,7 +854,6 @@ def test_fix_checks_the_effective_allow_list_comment_marker(
         assert (checkout / EXAMPLE).read_bytes() == original.encode()
 
 
-@pytest.mark.xfail(strict=True, reason="PP005 is not implemented yet")
 @pytest.mark.parametrize(
     ("neighbor", "fixable"),
     [
@@ -727,9 +901,6 @@ def test_fix_shared_comment_with_anchor_and_noneditable_pin(
         )
 
 
-@pytest.mark.xfail(
-    strict=True, reason="PP005 does not read config key comments"
-)
 @pytest.mark.parametrize(
     "config",
     [
@@ -761,9 +932,6 @@ def test_fix_honors_allow_list_mapping_key_directive(
     assert (checkout / EXAMPLE).read_bytes() == original.encode()
 
 
-@pytest.mark.xfail(
-    strict=True, reason="PP005 does not check shared SHA targets"
-)
 @pytest.mark.parametrize("suppressed", [False, True])
 def test_fix_preserves_sha_shared_with_allow_list_alias(
     checkout: Path, suppressed: bool
@@ -808,9 +976,6 @@ def test_fix_preserves_sha_shared_with_allow_list_alias(
         assert (checkout / EXAMPLE).read_bytes() == original.encode()
 
 
-@pytest.mark.xfail(
-    strict=True, reason="PP002 mistakes a header copy for the pin"
-)
 @pytest.mark.parametrize("quote", ["", "'"])
 def test_copy_check_skips_scalar_property_comments(
     checkout: Path, quote: str

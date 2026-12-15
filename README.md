@@ -197,7 +197,7 @@ should do:
 | `--allow-list`   | `off｜report｜update`      | `report` | `harden-runner` allow-list pins          |
 | `--stderr-merge` | `off｜report`              | `report` | Stderr merged into output used as data   |
 | `--python-path`  | `off｜report`              | `report` | Python runs that take in workspace files |
-| `--pin-policy`   | `off｜report`              | `report` | Checks pins against repository policy    |
+| `--pin-policy`   | `off｜report｜fix`         | `report` | Checks pins against repository policy    |
 
 <!-- markdownlint-enable MD013 MD060 -->
 
@@ -1551,13 +1551,16 @@ gha-workflow-linter lint --pin-policy report
 # Fail with exit code 9 on an unsuppressed finding or invalid policy file
 gha-workflow-linter lint --verify-pin-policy
 
+# Rewrite lagging mirror pins
+gha-workflow-linter lint --pin-policy fix
+
 # Skip this check
 gha-workflow-linter lint --pin-policy off
 ```
 
-The check does not rewrite files or resolve releases. To run it on its
-own, turn `--action-calls`, `--allow-list`, `--stderr-merge`, and
-`--python-path` off. With verification enabled, an incomplete scan
+The check never resolves releases. To run it on its own, turn
+`--action-calls`, `--allow-list`, `--stderr-merge`, and `--python-path` off.
+With verification enabled, an incomplete scan
 also fails. If an allow-list pin uses the `@<sha>` shorthand and neither
 the environment nor Git remotes identify its organisation, the scan
 reports the source line as a problem. Pass `--allow-list-org`
@@ -1616,6 +1619,54 @@ For Python, Bash, JavaScript, TypeScript, Go, TOML and YAML, the header
 must be a standalone line comment, not part of a string or heredoc.
 To suppress a PP004 finding, put `pin-policy-ok` on its header or
 coupling declaration. For PP003, put the directive at the pin.
+
+#### Mirrored pins
+
+Declare example callers or other YAML mirrors in `.github/pin-policy.yaml`:
+
+```yaml
+mirrors:
+  - examples/**/*.yaml
+  - examples/**/*.yml
+```
+
+Like `allow_list.extra_globs`, these are `pathlib`-style globs. `*`, `?`
+and character classes match within a path component, and `**` as a
+component matches zero or more directories. Patterns are relative to the
+repository root; absolute paths and `..` are invalid. The check skips
+ignored and excluded files, symbolic links and nested repositories.
+Workflow and action files remain sources even if a glob matches them.
+
+**PP005 Mirror lag** reports a different SHA or version comment on a
+mirrored `uses:` reference or harden-runner allow-list pin. It shows the
+SHA and version comment that the repository's workflows and actions
+use. It ignores tags, branches, local paths and dependencies that the
+source files do not pin. If the source SHAs disagree (PP001 for `uses:`)
+or the source pins share a SHA but disagree on the version comment, the
+mirror is unfixable. `pin-policy-ok` suppresses a finding and its repair.
+PP002 exempts the SHA in a mirrored pin, not other copies in the file.
+
+For example, after a source workflow moves `example/setup` to `v2.0.0`,
+`examples/caller.yaml` might still contain:
+
+```yaml
+- uses: 'example/setup@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'  # v1.0.0
+```
+
+After `--pin-policy fix`, the same line reads:
+
+```yaml
+- uses: 'example/setup@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'  # v2.0.0
+```
+
+`fix` rewrites the SHA and version token, preserving quotes,
+comment spacing, directives and line endings. Ambiguous source text
+(for example, a multi-line pin, a YAML anchor whose consumers need
+different SHAs, or a comment shared by pins that need different
+versions) stays unchanged. `fix` reports PP001 through PP004 without
+attempting repairs. The run lists the files it rewrote and exits 1 when
+it changed them. `update` is not supported: mirror pins follow the
+source, not a newer release.
 
 #### Deliberate copies
 
@@ -1837,6 +1888,9 @@ repos:
 With a release that includes pin policy checking, add `gha-pin-policy`
 to the `hooks` list to enforce it offline. The hook runs on staged text
 files and scans the whole checkout, including copies outside YAML.
+To rewrite lagging pins in declared mirrors, add `gha-pin-policy-fix`
+before it. The fix hook rewrites files and fails when it does so you can
+stage the updates. Keep `gha-pin-policy` to enforce the policy.
 
 ### As a GitHub Action
 
@@ -2453,7 +2507,7 @@ file given with `config-file` still decides it.
 | `verify-stderr-merge` | Fail when a high or medium stderr merge remains               | No       | `false` |
 | `python-path`         | Python-path check mode: `off` or `report`                     | No       |         |
 | `verify-python-path`  | Fail on PPA001 to PPA008, or PPA011 to PPA014 in an action    | No       | `false` |
-| `pin-policy`          | Pin policy check mode: `off` or `report`                      | No       |         |
+| `pin-policy`          | Pin policy check mode: `off`, `report` or `fix`               | No       |         |
 | `verify-pin-policy`   | Fail on unsuppressed findings or an invalid pin policy file   | No       | `false` |
 
 <!-- markdownlint-enable MD013 -->
@@ -2517,7 +2571,7 @@ Options:
                              on: low, medium or high (default: medium)
   --python-path MODE         off|report (default: report)
   --verify-python-path       Fail when a Python run takes in workspace files
-  --pin-policy MODE          off|report (default: report)
+  --pin-policy MODE          off|report|fix (default: report)
   --verify-pin-policy        Fail on unsuppressed findings or invalid policy
   --show-suppressed          List findings silenced by a directive
   --allow-prerelease         Allow prerelease versions for latest

@@ -67,12 +67,34 @@ class PinPolicyCoupling(BaseModel):
 
 
 class PinPolicyConfig(BaseModel):
-    """Repository-local minimum versions and vendored files."""
+    """Repository-local version floors, vendored files and pin mirrors."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     minimums: dict[PinPolicyKey, str] = Field(default_factory=dict)
     couplings: list[PinPolicyCoupling] = Field(default_factory=list)
+    mirrors: list[str] = Field(default_factory=list)
+
+    @field_validator("mirrors")
+    @classmethod
+    def validate_mirrors(cls, patterns: list[str]) -> list[str]:
+        """Require portable globs that cannot address a parent directory."""
+        for pattern in patterns:
+            path = PurePosixPath(pattern)
+            if (
+                not pattern.strip()
+                or not path.parts
+                or path.is_absolute()
+                or ".." in path.parts
+                or PureWindowsPath(pattern).drive
+                or "\\" in pattern
+                or "\0" in pattern
+                or any("**" in part and part != "**" for part in path.parts)
+            ):
+                raise ValueError(
+                    f"{pattern!r} is not a repository-relative glob"
+                )
+        return patterns
 
     @field_validator("minimums")
     @classmethod

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from importlib import import_module
 from io import StringIO
@@ -23,11 +23,13 @@ import yaml
 
 from .action_call_scanner import ActionCallPatterns
 from .allow_list_check import UNKNOWN_ORG_REASON, resolve_workflow_org
-from .allow_list_scanner import AllowListScanner
+from .allow_list_scanner import AllowListScanner, CommentPosition
+from .allow_list_spec import split_comment
 from .config import PIN_POLICY_PATH, load_pin_policy
 from .directives import Directive, parse_trailing_comment
 from .git_ignored import IgnoreIndex, tracked_files
 from .models import pin_policy_identity
+from .pin_policy_mirrors import PinSite, mirror_findings
 from .pin_policy_rules import (
     PinPolicyFinding,
     coupled_findings,
@@ -45,7 +47,8 @@ if TYPE_CHECKING:
 
     from tree_sitter import Node
 
-    from .pin_policy_rules import CommentSpans, HeaderLocations
+    from .allow_list_scanner import AllowListPin
+    from .pin_policy_rules import CommentSpans, CopyExemptions
     from .scanner import WorkflowScanner
 
 _COPY_LIMIT = 1024 * 1024
@@ -120,6 +123,8 @@ class PinPolicyResult:
     problems: list[str]
     verify: bool
     invalid_config: bool = False
+    fixed_files: dict[str, int] = field(default_factory=dict)
+    fix_failed: bool = False
 
     def has_findings(self) -> bool:
         """Whether at least one unsuppressed finding remains."""
@@ -162,15 +167,39 @@ def _use_pairs(
                 yield key, value
 
 
-def _action_pins(path: Path, relative: str) -> Iterator[PinPolicyFinding]:
-    text = path.read_text(encoding="utf-8")
+def _action_pins(
+    path: Path, relative: str, *, mirror: bool
+) -> Iterator[PinPolicyFinding]:
+    text = path.read_text(encoding="utf-8-sig" if mirror else "utf-8")
     root = yaml.compose(text, Loader=yaml.SafeLoader)
     if root is None:
         return
     lines = _yaml.split_lines(text)
-    columns = dict(_yaml.comment_columns(lines, (root,)))
+    spans = _yaml.scalar_spans((root,))
+    columns = {
+        index: column
+        for index, line in enumerate(lines)
+        if (column := _yaml.comment_column(line, spans.get(index, [])))
+        is not None
+    }
+
+    def trailing(index: int) -> str | None:
+        column = columns.get(index)
+        return lines[index][column:] if column is not None else None
+
+    def preceding(index: int) -> str | None:
+        return lines[index - 1] if index - 1 in columns else None
+
     for key, value in _use_pairs(root):
-        index = key.start_mark.line
+        key_line = key.start_mark.line
+        alias = value.start_mark.index < key.end_mark.index
+        value_line = value.start_mark.line
+        if alias:
+            # PyYAML marks aliases at their anchor, not at the uses site.
+            value_line = key_line
+        elif value.style in ("'", '"'):
+            value_line = value.end_mark.line
+        index = value_line if mirror else key_line
         coordinate = value.value.strip()
         if not ActionCallPatterns.COMMIT_SHA_PATTERN.fullmatch(
             coordinate.rpartition("@")[2]
@@ -182,17 +211,53 @@ def _action_pins(path: Path, relative: str) -> Iterator[PinPolicyFinding]:
         if call is None:
             continue
         action = pin_policy_identity(f"{call.organization}/{call.repository}")
-        column = columns.get(index)
-        comment = lines[index][column:] if column is not None else None
-        above = lines[index - 1] if index - 1 in columns else None
+        comment = trailing(index)
+        version = parse_trailing_comment(comment).version
+        suppressed = suppression(comment, preceding(key_line))
+        if index != key_line and suppression(comment, None) is None:
+            suppressed = suppression(trailing(key_line), preceding(key_line))
+            if suppressed is None:
+                suppressed = suppression(
+                    comment, preceding(value.start_mark.line)
+                )
+        site = None
+        sha_location = (
+            _yaml.scalar_ref_position(
+                lines, value, split_comment(coordinate)[0].rstrip()
+            )
+            if mirror
+            and ActionCallPatterns.COMMIT_SHA_PATTERN.fullmatch(call.reference)
+            else None
+        )
+        if (
+            sha_location is not None
+            and not alias
+            and index == value.start_mark.line == value.end_mark.line
+        ):
+            column = columns.get(index)
+            line = lines[index]
+            site = PinSite(
+                line,
+                sha_location[1],
+                (column, len(line)) if column is not None else None,
+                _yaml.line_ends_in_scalar(spans.get(index, [])),
+            )
         yield PinPolicyFinding(
             "PP001",
             relative,
             index + 1,
             action,
             call.reference.lower(),
-            parse_trailing_comment(comment).version,
-            suppression(comment, above),
+            version,
+            suppressed,
+            site=site,
+            sha_location=sha_location,
+            yaml_comment_line=index + 1 if mirror else None,
+            value_version=(
+                parse_trailing_comment(trailing(value_line)).version or version
+                if not mirror
+                else None
+            ),
         )
 
 
@@ -208,26 +273,103 @@ def _agreement(pins: Iterable[PinPolicyFinding]) -> list[PinPolicyFinding]:
     ]
 
 
-def _supplemental_paths(
+def _glob_paths(
     root: Path,
     scanner: WorkflowScanner,
     problems: list[str],
+    patterns: Iterable[str],
+    *,
+    label: str,
 ) -> set[Path]:
-    supplemental: set[Path] = set()
+    paths: set[Path] = set()
     ignored = scanner.ignored_paths(root)
-    for pattern in scanner.config.allow_list.extra_globs:
+    for pattern in patterns:
         errors: list[str] = []
         try:
             for match in ignored.glob(root, pattern, onerror=errors.append):
                 if not ignored.ignores(match, on_link_error=errors.append):
-                    supplemental.add(match)
+                    paths.add(match)
         except (OSError, ValueError, RuntimeError) as error:
             errors.append(str(error))
         problems.extend(
-            f"allow_list.extra_globs {pattern!r}: {message}"
+            f"{label} {pattern!r}: {message}"
             for message in dict.fromkeys(errors)
         )
-    return supplemental
+    return paths
+
+
+def _mirror_paths(
+    root: Path,
+    scanner: WorkflowScanner,
+    problems: list[str],
+    patterns: list[str],
+) -> set[Path]:
+    index = IgnoreIndex(scanner.config.git.timeout_seconds)
+    action_names = {f"action{ext}" for ext in scanner.config.scan_extensions}
+    paths = _glob_paths(root, scanner, problems, patterns, label="mirrors")
+    mirrors = set()
+    for path in sorted(paths):
+        relative = path.relative_to(root)
+        if (
+            path.suffix.lower() not in _YAML_SUFFIXES
+            or path.name in action_names
+            or relative == PIN_POLICY_PATH
+            or ".git" in relative.parts
+            or scanner._is_in_workflows_dir(relative)
+            or scanner._should_exclude_file(path, relative_path=relative)
+        ):
+            continue
+        try:
+            if (
+                stat.S_ISREG(path.lstat().st_mode)
+                and path.resolve() == path
+                and index.top(path.parent) in {root, None}
+            ):
+                mirrors.add(path)
+        except (OSError, RuntimeError) as error:
+            problems.append(f"mirrors {relative}: {error}")
+    return mirrors
+
+
+def _allow_list_site(pin: AllowListPin) -> PinSite | None:
+    end = pin.end_column
+    if end is None or pin.ref_location is None:
+        return None
+    line = pin.raw_line
+    span = None
+    if pin.comment_position is CommentPosition.IN_SCALAR:
+        ref_end = pin.ref_location[1] + len(pin.spec.ref)
+        marker = line.find("#", ref_end, end - 1)
+        if marker < 0:
+            return None
+        # A literal marker is only the first decoded marker if the text
+        # between it and the SHA decodes to separator whitespace.
+        separator = line[ref_end:marker]
+        decoded: object = (
+            yaml.safe_load(f'"{separator}"')
+            if line[end - 1] == '"' and "\\" in separator
+            else separator
+        )
+        if not isinstance(decoded, str) or not re.fullmatch(r"[ \t]+", decoded):
+            return None
+        span = (marker, end - 1)
+    elif pin.outer_comment is not None:
+        span = (len(line) - len(pin.outer_comment), len(line))
+    return PinSite(
+        line,
+        pin.ref_location[1],
+        span,
+        pin.line_ends_in_scalar,
+        outer_comment=pin.outer_comment,
+    )
+
+
+def _allow_list_mirror_suppression(pin: AllowListPin) -> str | None:
+    preceding = suppression(None, pin.preceding_comment)
+    for comment in (pin.spec.comment, pin.outer_comment):
+        if (inline := suppression(comment, None)) is not None:
+            return inline or preceding or pin.key_policy_suppression or ""
+    return preceding if preceding is not None else pin.key_policy_suppression
 
 
 def _allow_list_pins(
@@ -235,6 +377,8 @@ def _allow_list_pins(
     scanner: WorkflowScanner,
     files: list[Path],
     problems: list[str],
+    *,
+    mirror: bool,
 ) -> Iterator[PinPolicyFinding]:
     if not files:
         return
@@ -255,16 +399,34 @@ def _allow_list_pins(
             spec = pin.spec
             if ActionCallPatterns.COMMIT_SHA_PATTERN.fullmatch(spec.ref):
                 location = spec.source.subpath or settings.filename
+                reason = None
+                if mirror:
+                    reason = _allow_list_mirror_suppression(pin)
+                elif Directive.PIN_POLICY_OK in pin.directives:
+                    reason = pin.suppression_reason or ""
+                mirror_version = (
+                    pin.version_comment
+                    if pin.comment_position is CommentPosition.IN_SCALAR
+                    else parse_trailing_comment(pin.outer_comment).version
+                )
                 yield PinPolicyFinding(
                     "PP003",
                     path.relative_to(root).as_posix(),
                     pin.line_number,
                     f"{spec.host_org}/{spec.repo}//{location}",
                     spec.ref.lower(),
-                    pin.version_comment,
-                    (pin.suppression_reason or "")
-                    if Directive.PIN_POLICY_OK in pin.directives
-                    else None,
+                    mirror_version if mirror else pin.version_comment,
+                    reason,
+                    site=_allow_list_site(pin) if mirror else None,
+                    sha_location=pin.ref_location if mirror else None,
+                    yaml_comment_line=(
+                        pin.outer_comment_line
+                        if mirror
+                        and pin.comment_position
+                        is not CommentPosition.IN_SCALAR
+                        else None
+                    ),
+                    value_version=mirror_version if not mirror else None,
                 )
         for line, ref in sorted(allow_list.unresolved_org_refs):
             if ActionCallPatterns.COMMIT_SHA_PATTERN.fullmatch(ref):
@@ -475,7 +637,7 @@ def _copies(
     path: str,
     text: str,
     sources: dict[str, _PinSource],
-    headers: set[tuple[int, int]] | None,
+    exempt: set[tuple[int, int]] | None,
 ) -> Iterator[PinPolicyFinding]:
     suffix = Path(path).suffix.lower()
     comments: CommentSpans | None = None
@@ -484,7 +646,7 @@ def _copies(
         matched = sources.keys() & {
             match[0].lower()
             for match in _SHA.finditer(line)
-            if not headers or (number, match.start()) not in headers
+            if not exempt or (number, match.start()) not in exempt
         }
         if matched:
             if comments is None:
@@ -528,7 +690,7 @@ def _check_copies(
     sources: dict[str, _PinSource],
     source_paths: set[Path],
     problems: list[str],
-    headers: HeaderLocations,
+    exemptions: CopyExemptions,
 ) -> Iterator[PinPolicyFinding]:
     if not sources:
         return
@@ -550,7 +712,7 @@ def _check_copies(
         try:
             name = relative.as_posix()
             yield from _copies(
-                name, _copy_text(path), sources, headers.get(name)
+                name, _copy_text(path), sources, exemptions.get(name)
             )
         except (FileNotFoundError, NotADirectoryError):
             # A sparse checkout or a file deleted since the index was staged.
@@ -565,23 +727,22 @@ def repository_root(path: Path, *, timeout: int) -> Path:
     return IgnoreIndex(timeout).top(root) or root
 
 
-def scan_repository(
-    root: Path, scanner: WorkflowScanner, *, verify: bool
-) -> PinPolicyResult:
-    """Compare call sites and search the Git index's files in the working tree."""
-    root = repository_root(root, timeout=scanner.config.git.timeout_seconds)
-    discovery_start = len(scanner.discovery_problems)
-    files = set(scanner.find_workflow_files(root))
+def _scan_pin_files(
+    root: Path,
+    paths: set[Path],
+    sources: set[Path],
+    problems: list[str],
+    *,
+    mirror: bool = False,
+) -> tuple[list[PinPolicyFinding], list[Path]]:
     pins: list[PinPolicyFinding] = []
-    problems = list(dict.fromkeys(scanner.discovery_problems[discovery_start:]))
-    source_paths = set(files) | _supplemental_paths(root, scanner, problems)
     usable: list[Path] = []
-    for path in sorted(source_paths):
+    for path in sorted(paths):
         relative = path.relative_to(root).as_posix()
         try:
             if not stat.S_ISREG(path.stat().st_mode):
                 continue
-            found = list(_action_pins(path, relative))
+            found = list(_action_pins(path, relative, mirror=mirror))
         except (
             OSError,
             UnicodeDecodeError,
@@ -591,31 +752,95 @@ def scan_repository(
         ) as error:
             problems.append(f"{relative}: {error}")
         else:
-            if path in files:
+            if path in sources:
                 pins.extend(found)
             usable.append(path)
-    findings = _agreement(pins)
-    pins.extend(_allow_list_pins(root, scanner, usable, problems))
-    sources = _copy_sources(pins)
-    invalid_config = False
+    return pins, usable
+
+
+def _scan_mirrors(
+    root: Path,
+    scanner: WorkflowScanner,
+    paths: set[Path],
+    sources: Iterable[PinPolicyFinding],
+    problems: list[str],
+    exemptions: CopyExemptions,
+) -> list[PinPolicyFinding]:
+    pins, usable = _scan_pin_files(root, paths, paths, problems, mirror=True)
+    pins.extend(_allow_list_pins(root, scanner, usable, problems, mirror=True))
+    for pin in pins:
+        if pin.sha_location is not None:
+            exemptions.setdefault(pin.path, set()).add(pin.sha_location)
+    return list(
+        mirror_findings(
+            sorted(dict.fromkeys(pins), key=lambda p: (p.path, p.line)), sources
+        )
+    )
+
+
+def scan_repository(
+    root: Path, scanner: WorkflowScanner, *, verify: bool
+) -> PinPolicyResult:
+    """Compare call sites and search the Git index's files in the working tree."""
+    root = repository_root(root, timeout=scanner.config.git.timeout_seconds)
+    discovery_start = len(scanner.discovery_problems)
+    files = set(scanner.find_workflow_files(root))
+    problems = list(dict.fromkeys(scanner.discovery_problems[discovery_start:]))
+    invalid_config = None
     try:
         configured = load_pin_policy(root)
     except (OSError, ValueError, yaml.YAMLError, RuntimeError) as error:
-        problems.append(f"{PIN_POLICY_PATH}: {error}")
         configured = None
-        invalid_config = True
-    headers: HeaderLocations = {}
+        invalid_config = f"{PIN_POLICY_PATH}: {error}"
+    mirrors = set()
+    if configured is not None and configured[0].mirrors:
+        mirrors = _mirror_paths(root, scanner, problems, configured[0].mirrors)
+    supplemental = _glob_paths(
+        root,
+        scanner,
+        problems,
+        scanner.config.allow_list.extra_globs,
+        label="allow_list.extra_globs",
+    )
+    source_paths = files | (supplemental - mirrors)
+    pins, usable = _scan_pin_files(root, source_paths, files, problems)
+    findings = _agreement(pins)
+    pins.extend(_allow_list_pins(root, scanner, usable, problems, mirror=False))
+    if invalid_config is not None:
+        problems.append(invalid_config)
+    exemptions: CopyExemptions = {}
     configured_findings: list[PinPolicyFinding] = []
     if configured is not None:
         policy, text, node = configured
         configured_findings.extend(minimum_findings(pins, policy.minimums))
         if policy.couplings:
-            couplings, headers = coupled_findings(
+            couplings, exemptions = coupled_findings(
                 root, policy, text, node, pins, parse_comments=_copy_comments
             )
             configured_findings.extend(couplings)
+    if mirrors:
+        workflow_paths = {path.relative_to(root).as_posix() for path in files}
+        configured_findings.extend(
+            _scan_mirrors(
+                root,
+                scanner,
+                mirrors,
+                (pin for pin in pins if pin.path in workflow_paths),
+                problems,
+                exemptions,
+            )
+        )
     findings.extend(
-        _check_copies(root, scanner, sources, source_paths, problems, headers)
+        _check_copies(
+            root,
+            scanner,
+            _copy_sources(pins),
+            source_paths,
+            problems,
+            exemptions,
+        )
     )
     findings.extend(configured_findings)
-    return PinPolicyResult(root, findings, problems, verify, invalid_config)
+    return PinPolicyResult(
+        root, findings, problems, verify, invalid_config is not None
+    )
