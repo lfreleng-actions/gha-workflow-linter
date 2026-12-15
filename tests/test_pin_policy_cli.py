@@ -54,8 +54,13 @@ def _write(root: Path, name: str, text: str) -> None:
 
 
 @pytest.fixture
-def checkout(tmp_path: Path) -> Path:
-    root = shutil.copytree(FIXTURE, tmp_path / "checkout")
+def checkout(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    include_examples = getattr(request, "param", False)
+    root = shutil.copytree(
+        FIXTURE,
+        tmp_path / "checkout",
+        ignore=None if include_examples else shutil.ignore_patterns("examples"),
+    )
     (root / ".github").mkdir()
     (root / "workflows").rename(root / ".github/workflows")
     (root / COMPOSITE).parent.mkdir(parents=True)
