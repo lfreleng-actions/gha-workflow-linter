@@ -155,17 +155,20 @@ class DuplicateFixError(RuntimeError):
         line_number: The 1-based line both findings named.
     """
 
-    def __init__(self, file_path: Path, line_number: int) -> None:
+    def __init__(
+        self, file_path: Path, line_number: int, *, kind: str = "allow-list"
+    ) -> None:
         """Initialise the error.
 
         Args:
             file_path: The file both findings named.
             line_number: The 1-based line both findings named.
+            kind: The check planning the fixes.
         """
         self.file_path = file_path
         self.line_number = line_number
         super().__init__(
-            f"Two allow-list fixes claim line {line_number} of "
+            f"Two {kind} fixes claim line {line_number} of "
             f"{file_path}; one would be silently discarded"
         )
 

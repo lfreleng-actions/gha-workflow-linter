@@ -19,7 +19,7 @@ from .models import pin_policy_identity
 from .shell import _yaml
 from .version_utils import parse_pin_version
 
-HeaderLocations = dict[str, set[tuple[int, int]]]
+CopyExemptions = dict[str, set[tuple[int, int]]]
 CommentSpans = dict[int, tuple[int, str]]
 
 if TYPE_CHECKING:
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from .models import PinPolicyConfig, PinPolicyCoupling
+    from .pin_policy_mirrors import PinSite
 
     CommentParser = Callable[[str, str], CommentSpans | None]
 
@@ -52,6 +53,13 @@ class PinPolicyFinding:
     minimum: str | None = None
     coupled_path: str | None = None
     message: str | None = None
+    expected_sha: str | None = None
+    expected_comment: str | None = None
+    site: PinSite | None = None
+    sha_location: tuple[int, int] | None = None
+    yaml_comment_line: int | None = None
+    yaml_comment_fallback_line: int | None = None
+    value_versions: frozenset[str | None] = frozenset()
 
     @property
     def suppressed(self) -> bool:
@@ -233,7 +241,7 @@ def coupled_findings(
     pins: Iterable[PinPolicyFinding],
     *,
     parse_comments: CommentParser,
-) -> tuple[list[PinPolicyFinding], HeaderLocations]:
+) -> tuple[list[PinPolicyFinding], CopyExemptions]:
     """Check declared provenance and return the SHA locations PP002 may skip."""
     by_action: dict[str, set[str]] = defaultdict(set)
     for pin in pins:
@@ -241,7 +249,7 @@ def coupled_findings(
             by_action[pin_policy_identity(pin.action)].add(pin.sha)
     anchors = _coupling_anchors(text, node)
     findings: list[PinPolicyFinding] = []
-    headers: HeaderLocations = defaultdict(set)
+    headers: CopyExemptions = defaultdict(set)
     for coupling in policy.couplings:
         shas = by_action[coupling.action]
         header, problem = _coupling_status(root, coupling, shas, parse_comments)

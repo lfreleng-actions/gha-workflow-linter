@@ -105,15 +105,16 @@ from .allow_list_spec import (
     resolve_spec,
     split_comment,
 )
-from .directives import find_suppression, parse_trailing_comment
+from .directives import Directive, find_suppression, parse_trailing_comment
 from .scanner import WorkflowScanner
+from .shell import _yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from .allow_list_spec import ResolvedSpec
-    from .directives import Directive, Suppression, SuppressionSource
+    from .directives import Suppression, SuppressionSource
     from .models import Config
 
 __all__ = [
@@ -208,6 +209,14 @@ class UnpinnedOptIn(str, Enum):
 
 
 @dataclass(frozen=True)
+class AllowListPolicyUse:
+    """PP005 metadata for one consumer of an allow-list scalar."""
+
+    suppression: str | None
+    alias_version: tuple[int, str] | None = None  # 1-based line and version
+
+
+@dataclass(frozen=True)
 class AllowListPin:
     """A detected allow-list coordinate in a workflow file.
 
@@ -238,6 +247,14 @@ class AllowListPin:
             which is recorded and reported but never rewritten.
         unpinned_opt_in: What the paired flag in
             :data:`UNPINNED_FLAG_PAIRS` says about a floating ref.
+        end_column: End of the scalar, exclusive, if it is single-line.
+        ref_location: Line and column of the literal ref, even inside
+            a multi-line scalar, or ``None`` if not located.
+        outer_comment: YAML comment after the scalar or its block indicator.
+        outer_comment_line: 1-based line of the outer comment, even when
+            absent, or ``None`` when there is no supported comment site.
+        line_ends_in_scalar: Whether a scalar continues past the pin's line.
+        policy_uses: Consumer-specific YAML comments for pin policy.
     """
 
     file_path: Path
@@ -255,6 +272,12 @@ class AllowListPin:
     spec: ResolvedSpec
     auto_fixable: bool
     unpinned_opt_in: UnpinnedOptIn = UnpinnedOptIn.NONE
+    end_column: int | None = None
+    ref_location: tuple[int, int] | None = None
+    outer_comment: str | None = None
+    outer_comment_line: int | None = None
+    line_ends_in_scalar: bool = False
+    policy_uses: tuple[AllowListPolicyUse, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -263,6 +286,7 @@ class _Candidate:
 
     Attributes:
         node: The scalar node, carrying the source marks.
+        mapping_key: Key node holding the scalar, including its source marks.
         key_path: Document path to the scalar.
         key_name: Name of the mapping key holding the scalar.
         anchored: True when the location names the input (``with.config``
@@ -275,6 +299,7 @@ class _Candidate:
     """
 
     node: yaml.nodes.ScalarNode
+    mapping_key: yaml.nodes.ScalarNode
     key_path: tuple[str, ...]
     key_name: str
     anchored: bool
@@ -292,6 +317,8 @@ class _Lexical:
         comments: The trailing comments found, most authoritative first.
             Empty when the pin carries no comment at all.
         position: Which position the first comment came from.
+        outer_comment: YAML comment used by PP005.
+        outer_comment_line: 1-based line where that comment belongs.
     """
 
     raw_line: str
@@ -299,6 +326,8 @@ class _Lexical:
     auto_fixable: bool
     comments: tuple[str, ...]
     position: CommentPosition
+    outer_comment: str | None
+    outer_comment_line: int | None
 
 
 def _key_text(node: yaml.nodes.ScalarNode) -> str:
@@ -339,21 +368,19 @@ def _mapping_pairs(
     return pairs
 
 
-def _child(node: yaml.nodes.Node | None, key: str) -> yaml.nodes.Node | None:
-    """Return the value node of ``key`` within a mapping node.
-
-    Args:
-        node: The mapping to look in, or ``None``.
-        key: Raw key text to match, compared exactly.
-
-    Returns:
-        The value node, or ``None`` when the node is not a mapping or
-        holds no such key.
-    """
+def _child_pair(
+    node: yaml.nodes.Node | None, key: str
+) -> tuple[yaml.nodes.ScalarNode, yaml.nodes.Node] | None:
     for key_node, value_node in _mapping_pairs(node):
         if _key_text(key_node) == key:
-            return value_node
+            return key_node, value_node
     return None
+
+
+def _child(node: yaml.nodes.Node | None, key: str) -> yaml.nodes.Node | None:
+    """Return the value node of ``key`` within a mapping node, if present."""
+    pair = _child_pair(node, key)
+    return pair[1] if pair is not None else None
 
 
 def _flag_opt_in(node: yaml.nodes.Node | None) -> UnpinnedOptIn:
@@ -457,6 +484,7 @@ def _collect_with(
             name = _key_text(key_node)
             yield _Candidate(
                 node=value_node,
+                mapping_key=key_node,
                 key_path=(*prefix, "with", name),
                 key_name=name,
                 anchored=step and name == "config",
@@ -484,6 +512,7 @@ def _collect_env(
             name = _key_text(key_node)
             yield _Candidate(
                 node=value_node,
+                mapping_key=key_node,
                 key_path=(*prefix, "env", name),
                 key_name=name,
                 anchored=False,
@@ -553,11 +582,15 @@ def _collect_input_defaults(
         One candidate per input carrying a scalar default.
     """
     for key_node, input_node in _mapping_pairs(inputs_node):
-        default = _child(input_node, "default")
+        pair = _child_pair(input_node, "default")
+        if pair is None:
+            continue
+        default_key, default = pair
         if isinstance(default, yaml.nodes.ScalarNode):
             name = _key_text(key_node)
             yield _Candidate(
                 node=default,
+                mapping_key=default_key,
                 key_path=(*prefix, "inputs", name, "default"),
                 key_name=name,
                 anchored=False,
@@ -662,7 +695,12 @@ def _yaml_comment(raw_line: str, end_column: int) -> str | None:
     return comment or None
 
 
-def _preceding_comment_line(lines: Sequence[str], index: int) -> str | None:
+def _preceding_comment_line(
+    lines: Sequence[str],
+    index: int,
+    *,
+    spans: Iterable[_yaml.Span] | None = None,
+) -> str | None:
     """Return the immediately preceding line when it is a comment.
 
     A preceding-line directive binds to exactly one pin, so a blank line
@@ -671,6 +709,8 @@ def _preceding_comment_line(lines: Sequence[str], index: int) -> str | None:
     Args:
         lines: The file's lines, without line endings.
         index: 0-based index of the pinned line.
+        spans: Scalar bounds on the preceding line. Omit for legacy
+            lexical detection.
 
     Returns:
         The preceding line, or ``None`` when there is none or it is not
@@ -679,7 +719,69 @@ def _preceding_comment_line(lines: Sequence[str], index: int) -> str | None:
     if index <= 0 or index > len(lines):
         return None
     previous = lines[index - 1]
-    return previous if previous.lstrip().startswith("#") else None
+    if not previous.lstrip().startswith("#"):
+        return None
+    if spans is not None:
+        column = _yaml.comment_column(previous, spans)
+        if column is None or previous[:column].strip():
+            return None
+    return previous
+
+
+def _policy_comment(
+    lines: Sequence[str],
+    spans: Mapping[int, Sequence[_yaml.Span]],
+    line: int,
+    min_column: int = 0,
+) -> str | None:
+    text = lines[line]
+    column = _yaml.comment_column(text, spans.get(line, ()))
+    return (
+        text[column:] if column is not None and column >= min_column else None
+    )
+
+
+def _policy_use(
+    candidate: _Candidate,
+    pin: AllowListPin,
+    lines: Sequence[str],
+    spans: Mapping[int, Sequence[_yaml.Span]],
+    alias_line: int | None,
+) -> AllowListPolicyUse:
+    start, end = (
+        candidate.mapping_key.start_mark,
+        candidate.mapping_key.end_mark,
+    )
+    value = candidate.node.start_mark
+    if alias_line is not None:
+        outer, value_line = (
+            _policy_comment(lines, spans, alias_line),
+            alias_line,
+        )
+    elif value.index >= end.index:
+        outer, value_line = pin.outer_comment, value.line
+    else:
+        outer, value_line = None, start.line
+    comments = (
+        (outer, value_line),
+        (_policy_comment(lines, spans, end.line, end.column), start.line),
+    )
+    reason = None
+    for inline, line in comments:
+        above = _preceding_comment_line(
+            lines, line, spans=spans.get(line - 1, ())
+        )
+        found = find_suppression(comment=inline, preceding_line=above)
+        if found is not None and Directive.PIN_POLICY_OK in found.directives:
+            reason = reason or found.reason or ""
+    if (
+        alias_line is not None
+        and alias_line + 1 != pin.outer_comment_line
+        and pin.comment_position is not CommentPosition.IN_SCALAR
+        and (version := parse_trailing_comment(outer).version) is not None
+    ):
+        return AllowListPolicyUse(reason, (alias_line + 1, version))
+    return AllowListPolicyUse(reason)
 
 
 def _matches_key_pattern(name: str, patterns: Sequence[str]) -> bool:
@@ -818,52 +920,68 @@ class AllowListScanner:
         if root is None:
             return []
 
-        # Comments are lexical and absent from the composed tree, so the
-        # source is read back for the version comment, the quoting style
-        # and any suppression directive.
         try:
-            lines = file_path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError) as error:
+            text = file_path.read_text(encoding="utf-8")
+            candidates = list(_collect_candidates(root))
+            aliases = (
+                _yaml.alias_value_lines(text)
+                if any(
+                    item.node.start_mark.index < item.mapping_key.end_mark.index
+                    for item in candidates
+                )
+                else {}
+            )
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
             self.logger.warning(f"Error reading file {file_path}: {error}")
             return []
 
-        # A YAML anchor shares one scalar node between every alias of
-        # it, and the walk offers that node once per location it
-        # appears in: an ``env`` variable written ``&pin`` and consumed
-        # as ``config: *pin`` arrives twice, with one source position.
-        # Two pins on one line make the fixer refuse the whole file, so
-        # a node yields a pin once. It counts as seen only once it has
-        # produced a pin, so an alias under an unrecognised key cannot
-        # hide the same node under a recognised one later in the walk.
-        # Each recognised use may carry its own paired flag, so the pin
-        # takes the opt-in of every use, whichever order they come in.
-        pins: list[AllowListPin] = []
-        seen: dict[int, int] = {}
-        uses: list[list[UnpinnedOptIn]] = []
-        for candidate in _collect_candidates(root):
-            index = seen.get(id(candidate.node))
-            if index is not None:
-                if self._resolve_candidate(candidate) is not None:
-                    uses[index].append(candidate.unpinned_opt_in)
-                self.logger.debug(
-                    f"Skipping {'.'.join(candidate.key_path)}: an alias "
-                    "of a pin already recorded"
-                )
-                continue
-            pin = self._build_pin(candidate, file_path, lines)
-            if pin is not None:
-                seen[id(candidate.node)] = len(pins)
-                pins.append(pin)
-                uses.append([candidate.unpinned_opt_in])
-
-        pins = [
-            replace(pin, unpinned_opt_in=_merge_opt_ins(opt_ins))
-            if len(opt_ins) > 1
-            else pin
-            for pin, opt_ins in zip(pins, uses, strict=True)
-        ]
+        lines = _yaml.split_lines(text.removeprefix("\ufeff"))
+        pins = self._scan_pins(
+            candidates,
+            file_path,
+            lines,
+            _yaml.scalar_spans((root,), lines),
+            aliases,
+        )
         self.logger.debug(f"Found {len(pins)} allow-list pins in {file_path}")
         return pins
+
+    def _scan_pins(
+        self,
+        candidates: Sequence[_Candidate],
+        file_path: Path,
+        lines: Sequence[str],
+        spans: Mapping[int, Sequence[_yaml.Span]],
+        aliases: Mapping[int, int],
+    ) -> list[AllowListPin]:
+        # Yield one rewrite target per scalar while retaining the policy
+        # comments and opt-in flags of each recognised consumer.
+        shared: dict[
+            int,
+            tuple[AllowListPin, list[UnpinnedOptIn], list[AllowListPolicyUse]],
+        ] = {}
+        for candidate in candidates:
+            marker = id(candidate.node)
+            if marker not in shared:
+                pin = self._build_pin(candidate, file_path, lines, spans)
+                if pin is None:
+                    continue
+                shared[marker] = (pin, [], [])
+            elif self._resolve_candidate(candidate) is None:
+                continue
+            pin, opt_ins, uses = shared[marker]
+            opt_ins.append(candidate.unpinned_opt_in)
+            alias_line = aliases.get(candidate.mapping_key.start_mark.index)
+            uses.append(_policy_use(candidate, pin, lines, spans, alias_line))
+
+        return [
+            replace(
+                pin,
+                unpinned_opt_in=_merge_opt_ins(opt_ins),
+                policy_uses=tuple(uses),
+            )
+            for pin, opt_ins, uses in shared.values()
+        ]
 
     def scan_files(
         self, paths: Iterable[Path]
@@ -958,6 +1076,7 @@ class AllowListScanner:
         node: yaml.nodes.ScalarNode,
         in_scalar_comment: str,
         lines: Sequence[str],
+        spans: Mapping[int, Sequence[_yaml.Span]],
     ) -> _Lexical:
         """Recover the source-level facts around a candidate scalar.
 
@@ -966,20 +1085,23 @@ class AllowListScanner:
             in_scalar_comment: Comment found inside the scalar, ``""``
                 when it has none.
             lines: The file's lines, without line endings.
+            spans: Scalar bounds on each source line.
 
         Returns:
             The quoting, fixability and trailing comments of the pin.
             The in-scalar comment is listed first when present, because
             it is the one the action itself sees; a YAML comment on the
-            same line follows it. A multi-line scalar contributes no
-            YAML comment, since its end mark is on another line.
+            same line follows it. The outer comment is also retained
+            separately for PP005, including on a block indicator or the
+            line where a plain or quoted scalar ends.
         """
         start = node.start_mark
+        end = node.end_mark
         raw_line = lines[start.line] if start.line < len(lines) else ""
-        multiline = start.line != node.end_mark.line
+        multiline = start.line != end.line
 
         yaml_comment = (
-            None if multiline else _yaml_comment(raw_line, node.end_mark.column)
+            None if multiline else _yaml_comment(raw_line, end.column)
         )
         comments = tuple(
             comment
@@ -993,12 +1115,24 @@ class AllowListScanner:
         else:
             position = CommentPosition.NONE
 
+        outer_comment, outer_comment_line = None, None
+        line, column = (
+            _yaml.scalar_content_start(lines, node)
+            if node.style in ("|", ">")
+            else (end.line, end.column)
+        )
+        if line < len(lines):
+            outer_comment_line = line + 1
+            outer_comment = _policy_comment(lines, spans, line, column)
+
         return _Lexical(
             raw_line=raw_line,
             quote_style=_quote_style(raw_line, start.column),
             auto_fixable=not multiline,
             comments=comments,
             position=position,
+            outer_comment=outer_comment,
+            outer_comment_line=outer_comment_line,
         )
 
     def _find_suppression(
@@ -1035,6 +1169,7 @@ class AllowListScanner:
         candidate: _Candidate,
         file_path: Path,
         lines: Sequence[str],
+        spans: Mapping[int, Sequence[_yaml.Span]],
     ) -> AllowListPin | None:
         """Turn a recognised candidate into a fully anchored pin.
 
@@ -1042,6 +1177,7 @@ class AllowListScanner:
             candidate: A scalar offered by the structural walk.
             file_path: File the scalar was found in.
             lines: The file's lines, without line endings.
+            spans: Scalar bounds on each source line.
 
         Returns:
             The pin, or ``None`` when the candidate is not one.
@@ -1052,11 +1188,16 @@ class AllowListScanner:
 
         node = candidate.node
         raw_value, in_scalar_comment = split_comment(str(node.value))
-        lexical = self._lexical_context(node, in_scalar_comment, lines)
+        lexical = self._lexical_context(node, in_scalar_comment, lines, spans)
         suppression = self._find_suppression(
             lexical, node.start_mark.line, lines
         )
         effective = lexical.comments[0] if lexical.comments else None
+        ref_location = (
+            _yaml.scalar_ref_position(lines, node, raw_value.strip())
+            if spec.source.ref
+            else None
+        )
 
         return AllowListPin(
             file_path=file_path,
@@ -1082,4 +1223,11 @@ class AllowListScanner:
             spec=spec,
             auto_fixable=lexical.auto_fixable,
             unpinned_opt_in=candidate.unpinned_opt_in,
+            end_column=node.end_mark.column if lexical.auto_fixable else None,
+            ref_location=ref_location,
+            outer_comment=lexical.outer_comment,
+            outer_comment_line=lexical.outer_comment_line,
+            line_ends_in_scalar=_yaml.line_ends_in_scalar(
+                spans.get(node.start_mark.line, ())
+            ),
         )

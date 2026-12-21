@@ -1114,7 +1114,7 @@ _PIN_POLICY_OPTION = typer.Option(
     PIN_POLICY.default_mode,
     "--pin-policy",
     metavar="MODE",
-    help="Check pins against repository policy: off or report (default: report)",
+    help="Check pins against repository policy: off, report or fix (default: report)",
 )
 _VERIFY_PIN_POLICY_OPTION = typer.Option(
     False,
@@ -4035,6 +4035,7 @@ def _finish_short_circuit(
         What the run produced, for aggregation by the caller.
     """
     merges, runs, pin_policy = offline
+    pin_policy = pin_policy_report.fix_mirrors(scanner, pin_policy)
     payload = None
     sink = _DocumentSink.for_options(options)
     if collect_json or sink.wanted:
@@ -4123,6 +4124,7 @@ def _finish_validation(
     """Publish validation results and record the repository's outcome."""
     config, options, scanner, collect_json, rate_limited = context
     merges, runs, pins = offline
+    pins = pin_policy_report.fix_mirrors(scanner, pins)
     payload = _emit_results(
         options,
         scanner,
@@ -4700,12 +4702,15 @@ def _display_multi_repo_summary(
 
     for repository, outcome in results:
         allow_list = outcome.allow_list
+        pin_policy = outcome.pin_policy
         pins = len(allow_list.findings) if allow_list else 0
         # What still needs attention, not what was found: a pin the
         # sweep rewrote is no longer stale, and showing it as both
         # stale and fixed reads as a contradiction.
         stale = len(allow_list.outstanding) if allow_list else 0
         fixed = allow_list.fixed_count if allow_list else 0
+        if pin_policy is not None:
+            fixed += sum(pin_policy.fixed_files.values())
         table.add_row(
             _repository_label(repository, root),
             str(pins),
@@ -4816,7 +4821,11 @@ def _sweep_status(outcome: RunOutcome) -> str:
     # Nothing outstanding, so any rewriting that happened finished the
     # job. Allow-list rewrites are tracked on their own outcome rather
     # than in the action-call fixer's tally, so both count here.
-    if outcome.files_changed or (allow_list and allow_list.fixed_count):
+    if (
+        outcome.files_changed
+        or (allow_list and allow_list.fixed_count)
+        or (outcome.pin_policy and outcome.pin_policy.fixed_files)
+    ):
         return "[yellow]updated[/yellow]"
 
     return (

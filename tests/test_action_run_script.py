@@ -1080,6 +1080,12 @@ def _python_path_finding(
 class TestPinPolicy:
     """Pin policy inputs reach the CLI and preserve its enforcement status."""
 
+    def test_fix_mode_passes_through(self, run_action: Any) -> None:
+        result = run_action({"pin-policy": "fix"}, exit_status=1)
+
+        assert result.value_of("--pin-policy") == "fix"
+        assert result.returncode == 1
+
     def test_inputs_and_exit_code(self, run_action: Any) -> None:
         result = run_action(
             {"pin-policy": "report", "verify-pin-policy": "true"},
@@ -1096,7 +1102,7 @@ class TestPinPolicy:
 
         assert result.returncode == 2
         assert result.invocations == []
-        assert "'pin-policy' must be off or report" in result.stdout
+        assert "'pin-policy' must be off, report or fix" in result.stdout
 
 
 class TestPythonPath:
