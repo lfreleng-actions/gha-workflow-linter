@@ -151,8 +151,8 @@ def test_minimums_follow_call_site_comments(checkout: Path) -> None:
         ("--", ""),
         ("<!--", " -->"),
         ("<!--", "-->"),
-        pytest.param("<!--", " --!>", marks=pytest.mark.xfail(strict=True)),
-        pytest.param("<!--", "--!>", marks=pytest.mark.xfail(strict=True)),
+        ("<!--", " --!>"),
+        ("<!--", "--!>"),
     ],
 )
 def test_coupled_header_exempts_only_its_sha(
