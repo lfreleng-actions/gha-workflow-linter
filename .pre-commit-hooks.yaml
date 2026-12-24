@@ -65,7 +65,7 @@
 - id: gha-pin-policy
   name: GitHub Actions pin policy
   description: >-
-    Check pin agreement, copies, configured minimums and coupled files.
+    Check pin agreement, copies, minimums, coupled files and mirrors.
     Runs offline and scans the whole repository.
   entry: gha-workflow-linter
   language: python
@@ -85,5 +85,28 @@
     - --pin-policy
     - report
     - --verify-pin-policy
+  always_run: false
+  require_serial: true
+
+- id: gha-pin-policy-fix
+  name: Sync GitHub Actions pin mirrors
+  description: Rewrite pins in declared mirrors to match workflow pins offline.
+  entry: gha-workflow-linter
+  language: python
+  types: [text]
+  pass_filenames: false
+  args:
+    - lint
+    - .
+    - --action-calls
+    - "off"
+    - --allow-list
+    - "off"
+    - --stderr-merge
+    - "off"
+    - --python-path
+    - "off"
+    - --pin-policy
+    - fix
   always_run: false
   require_serial: true

@@ -322,12 +322,9 @@ Advisory by default: a finding only fails the run under
 PIN_POLICY: Final = CheckSpec(
     id=CheckId.PIN_POLICY,
     flag="--pin-policy",
-    supported_modes=frozenset({CheckMode.OFF, CheckMode.REPORT}),
+    supported_modes=frozenset({CheckMode.OFF, CheckMode.REPORT, CheckMode.FIX}),
     default_mode=CheckMode.REPORT,
     refusals={
-        CheckMode.FIX: (
-            "rewriting mirrored copies is not implemented yet (#508 phase 3)"
-        ),
         CheckMode.UPDATE: "pin policy does not advance pins",
     },
 )

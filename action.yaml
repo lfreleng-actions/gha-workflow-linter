@@ -168,8 +168,8 @@ inputs:
     default: "false"
   pin-policy:
     description: >
-      Check pin agreement, copies, configured minimums and coupled files.
-      Choose off or report; the default is report.
+      Check pin agreement, copies, minimums, coupled files and mirrors.
+      Choose off, report or fix; the default is report.
     required: false
   verify-pin-policy:
     description: >
@@ -581,7 +581,7 @@ runs:
             ;;
           *)
             echo "::error title=Invalid input::'pin-policy' must be" \
-              "off or report, not '$(command_data "$INPUT_PIN_POLICY")'"
+              "off, report or fix, not '$(command_data "$INPUT_PIN_POLICY")'"
             exit 2
             ;;
         esac
