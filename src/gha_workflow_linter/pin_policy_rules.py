@@ -33,9 +33,10 @@ if TYPE_CHECKING:
 
 _VENDORED = re.compile(
     r"""^[ \t]*[^\w\s"'`]+[ \t]*vendored from (?P<action>[^@\s]+)@"""
-    r"(?P<sha>[0-9A-Fa-f]{40})(?=$|[ \t\r]|-->|\*/|\*\))"
+    r"(?P<sha>[0-9A-Fa-f]{40})(?=$|[ \t\r]|--!?>|\*/|\*\))"
 )
-_COMMENT_END = re.compile(r"\s*(?:-->|\*/|\*\))\s*$")
+# HTML also ends a comment at "--!>", so accept it beside "-->".
+_COMMENT_END = re.compile(r"\s*(?:--!?>|\*/|\*\))\s*$")
 _DIRECTIVE_MARKER = re.compile(r"^[ \t]*[^\w\s\"'`]+[ \t]*")
 
 

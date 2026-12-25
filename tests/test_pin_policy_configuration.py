@@ -13,6 +13,7 @@ import pytest
 
 from gha_workflow_linter import cli
 from gha_workflow_linter.models import CLIOptions, Config
+from gha_workflow_linter.pin_policy_rules import _read_header
 from tests.conftest import strip_ansi
 from tests.test_pin_policy_cli import (
     ALLOW,
@@ -142,26 +143,45 @@ def test_minimums_follow_call_site_comments(checkout: Path) -> None:
     assert "minimum 1.10.0" in text
 
 
-@pytest.mark.parametrize("marker", ["#", "//", "--", "<!--"])
+@pytest.mark.parametrize(
+    ("marker", "closing"),
+    [
+        ("#", ""),
+        ("//", ""),
+        ("--", ""),
+        ("<!--", " -->"),
+        ("<!--", "-->"),
+        ("<!--", " --!>"),
+        ("<!--", "--!>"),
+    ],
+)
 def test_coupled_header_exempts_only_its_sha(
-    checkout: Path, marker: str
+    checkout: Path, marker: str, closing: str
 ) -> None:
     _write(checkout, COPY, "")
     _write(checkout, POLICY, COUPLING)
-    closing = " -->" if marker == "<!--" else ""
     _write(
         checkout,
         VENDOR,
+        f"{marker} gha-workflow-linter: pin-policy-ok -- deliberate{closing}\n"
         f"{marker} vendored from example/setup@{FIRST.upper()}{closing}\n"
         f"{marker} Another copy: {FIRST}\n",
     )
     _git(checkout, "add", VENDOR)
 
+    header = _read_header(
+        checkout / VENDOR,
+        "example/setup",
+        lambda _text, _suffix: None,
+    )
+    assert header is not None
+    assert header.suppression == "deliberate"
+
     result = _lint(checkout, "--format", "json", "--verify-pin-policy")
 
     assert result.exit_code == 9
     assert [(f["rule"], f["path"], f["line"]) for f in _findings(result)] == [
-        ("PP002", VENDOR, 2)
+        ("PP002", VENDOR, 3)
     ]
 
 
