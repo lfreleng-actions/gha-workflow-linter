@@ -90,7 +90,7 @@ repos:
           - pydantic>=2.14.4
           - pydantic-settings>=2.16.4
           - typer>=0.29.5
-          - types-pyyaml>=6.0.12.20261220
+          - types-pyyaml>=6.0.12.20261223
           - pyyaml>=6.0.5
           - rich>=15.0.0
           - httpx>=0.29.0
